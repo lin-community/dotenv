@@ -1,0 +1,56 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.fs
+
+@Test
+fun TestParseBasicAndComments(t: *testing.Test) {
+	let src = """
+# Database configuration
+APP_NAME = lin-demo
+PORT=8080 # inline comment
+export DEBUG = true
+EMPTY=
+URL=https://example.com#anchor
+"""
+	let env = Parse(src)
+	t.Equal(env.GetOr("APP_NAME", ""), "lin-demo")
+	t.Equal(env.GetOr("PORT", ""), "8080")
+	t.Equal(env.GetOr("DEBUG", ""), "true")
+	t.Equal(env.GetOr("EMPTY", "x"), "")
+	t.Equal(env.GetOr("URL", ""), "https://example.com#anchor")
+}
+
+@Test
+fun TestParseQuotesAndEscapes(t: *testing.Test) {
+	let src = "DOUBLE=\"hello\\nworld\\t!\"\r\nSINGLE='keep # literal \\n'\r\nQUOTED_HASH=\"a # b\" # trailing\r\n"
+	let env = Parse(src)
+	t.Equal(env.GetOr("DOUBLE", ""), "hello\nworld\t!")
+	t.Equal(env.GetOr("SINGLE", ""), "keep # literal \\n")
+	t.Equal(env.GetOr("QUOTED_HASH", ""), "a # b")
+}
+
+@Test
+fun TestLoadFileAndGetOr(t: *testing.Test) {
+	let missing = LoadFile(".lin/tmp/does_not_exist.env")
+	let isErr = match missing {
+		.Err(_) => true
+		.Ok(_) => false
+	}
+	t.Assert(isErr, "missing file should return Err")
+
+	_ = fs.EnsureDir(".lin/tmp")
+	let p = ".lin/tmp/sample.env"
+	_ = fs.WriteText(p, "HOST=127.0.0.1\nPORT=3000\n")
+	let env: Map[String, String] = match LoadFile(p) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Assert(false, e)
+			[:]
+		}
+	}
+	t.Equal(GetOr(env, "HOST", "0.0.0.0"), "127.0.0.1")
+	t.Equal(GetOr(env, "PORT", "8080"), "3000")
+	t.Equal(GetOr(env, "LIN_TEST_UNSET_KEY_999", "fallback"), "fallback")
+	_ = fs.Remove(p)
+}
