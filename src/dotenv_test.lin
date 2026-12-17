@@ -4,7 +4,7 @@ import std.testing
 import std.fs
 
 @Test
-fun TestParseBasicAndComments(t: *testing.Test) {
+fun TestParseBasicAndComments(t: ^testing.Test) {
 	let src = """
 # Database configuration
 APP_NAME = lin-demo
@@ -22,7 +22,7 @@ URL=https://example.com#anchor
 }
 
 @Test
-fun TestParseQuotesAndEscapes(t: *testing.Test) {
+fun TestParseQuotesAndEscapes(t: ^testing.Test) {
 	let src = "DOUBLE=\"hello\\nworld\\t!\"\r\nSINGLE='keep # literal \\n'\r\nQUOTED_HASH=\"a # b\" # trailing\r\n"
 	let env = Parse(src)
 	t.Equal(env.GetOr("DOUBLE", ""), "hello\nworld\t!")
@@ -31,7 +31,7 @@ fun TestParseQuotesAndEscapes(t: *testing.Test) {
 }
 
 @Test
-fun TestLoadFileAndGetOr(t: *testing.Test) {
+fun TestLoadFileAndGetOr(t: ^testing.Test) {
 	let missing = LoadFile(".lin/tmp/does_not_exist.env")
 	let isErr = match missing {
 		.Err(_) => true
