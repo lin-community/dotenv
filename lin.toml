@@ -1,6 +1,9 @@
 [package]
 name = "dotenv"
-version = "0.1.0"
+version = "0.1.1"
 entry = "src"
+description = "Lightweight, zero-dependency .env file parser and environment loader."
+description_zh = "轻量零依赖 .env 文件解析与环境变量加载器。"
+license = "Apache-2.0"
 
 [dependencies]

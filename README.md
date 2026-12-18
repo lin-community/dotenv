@@ -8,7 +8,7 @@ Add `lin-community/dotenv` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/dotenv" = "0.1.0"
+"lin-community/dotenv" = "0.1.1"
 ```
 
 Then fetch and build:

@@ -60,9 +60,7 @@ fun ParseValue(raw: String) -> String {
 				i += 2
 				continue
 			}
-			if b == b'"' {
-				return UnescapeDoubleQuoted(v.Slice(1, i))
-			}
+			if b == b'"' { return UnescapeDoubleQuoted(v.Slice(1, i)) }
 			i += 1
 		}
 		return UnescapeDoubleQuoted(v.Slice(1, v.Len()))
@@ -70,9 +68,7 @@ fun ParseValue(raw: String) -> String {
 	if first == b'\'' {
 		var i = 1
 		for i < v.Len() {
-			if v.ByteAt(i) == b'\'' {
-				return v.Slice(1, i)
-			}
+			if v.ByteAt(i) == b'\'' { return v.Slice(1, i) }
 			i += 1
 		}
 		return v.Slice(1, v.Len())
@@ -99,9 +95,7 @@ pub fun Parse(src: String) -> Map[String, String] {
 		}
 		var line = TrimWs(src.Slice(pos, nl))
 		pos = nl + 1
-		if line.Len() == 0 || line.ByteAt(0) == b'#' {
-			continue
-		}
+		if line.Len() == 0 || line.ByteAt(0) == b'#' { continue }
 		if line.StartsWith("export ") || line.StartsWith("export\t") {
 			line = TrimWs(line.Slice(7, line.Len()))
 		}
@@ -125,20 +119,14 @@ pub fun Parse(src: String) -> Map[String, String] {
 
 /// Reads and parses a `.env` file from disk.
 pub fun LoadFile(path: String) -> Map[String, String] ! String {
-	if !fs.Exists(path) {
-		return .Err("dotenv: file not found: " + path)
-	}
+	if !fs.Exists(path) { return .Err("dotenv: file not found: " + path) }
 	.Ok(Parse(fs.ReadText(path)))
 }
 
 /// Looks up `key` in the parsed `.env` map first, then process environment, then `fallback`.
 pub fun GetOr(env: Map[String, String], key: String, fallback: String) -> String {
-	if env.Has(key) {
-		return env.GetOr(key, fallback)
-	}
+	if env.Has(key) { return env.GetOr(key, fallback) }
 	let sys = os.Env(key)
-	if sys != "" {
-		return sys
-	}
+	if sys != "" { return sys }
 	fallback
 }

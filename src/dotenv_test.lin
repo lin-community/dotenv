@@ -6,13 +6,13 @@ import std.fs
 @Test
 fun TestParseBasicAndComments(t: ^testing.Test) {
 	let src = """
-# Database configuration
-APP_NAME = lin-demo
-PORT=8080 # inline comment
-export DEBUG = true
-EMPTY=
-URL=https://example.com#anchor
-"""
+		# Database configuration
+		APP_NAME = lin-demo
+		PORT=8080 # inline comment
+		export DEBUG = true
+		EMPTY=
+		URL=https://example.com#anchor
+		"""
 	let env = Parse(src)
 	t.Equal(env.GetOr("APP_NAME", ""), "lin-demo")
 	t.Equal(env.GetOr("PORT", ""), "8080")
