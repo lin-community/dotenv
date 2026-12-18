@@ -1,6 +1,6 @@
 # dotenv
 
-Lightweight, zero-dependency `.env` parser and loader for the [Lin](https://github.com/mogud/lin) programming language.
+Lightweight, zero-dependency `.env` parser and loader for the [Lin](https://github.com/linlang-dev/lin) programming language.
 
 ## Installation
 
