@@ -4,11 +4,11 @@ Lightweight, zero-dependency `.env` parser and loader for the [Lin](https://gith
 
 ## Installation
 
-Add `mogud/dotenv` to your `lin.toml`:
+Add `lin-community/dotenv` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"mogud/dotenv" = "0.1.0"
+"lin-community/dotenv" = "0.1.0"
 ```
 
 Then fetch and build:
