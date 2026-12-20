@@ -134,6 +134,63 @@ fun TestLoadFileAndGetOr(t: ^testing.Test) {
 	_ = fs.Remove(p)
 }
 
+@Test
+fun TestNestedVariableExpansion(t: ^testing.Test) {
+	let src = "HOST=app.local\nPORT=8080\nFALLBACK=backup.local\nA=\${MISSING_A:-\${HOST}}\nB=\${MISSING_B:-\${MISSING_C:-deep_default}}\nC=\${HOST:-\${FALLBACK}}\nD=\${MISSING_D:-$HOST:$PORT}\nE=\"https://\${MISSING_HOST:-\${FALLBACK}}:\${MISSING_PORT:-8080}/api\"\nF=\${MISSING_F:-\${MISSING_G:-\${HOST}}}\nG=prefix-\${MISSING_G:-\${MISSING_H:-mid}}-\${PORT}-suffix\nH=\${MISSING_H:-\${HOST:-nested_ignored}}\n"
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("A", ""), "app.local")
+	t.Equal(env.GetOr("B", ""), "deep_default")
+	t.Equal(env.GetOr("C", ""), "app.local")
+	t.Equal(env.GetOr("D", ""), "app.local:8080")
+	t.Equal(env.GetOr("E", ""), "https://backup.local:8080/api")
+	t.Equal(env.GetOr("F", ""), "app.local")
+	t.Equal(env.GetOr("G", ""), "prefix-mid-8080-suffix")
+	t.Equal(env.GetOr("H", ""), "app.local")
+}
+
+@Test
+fun TestNestedExpansionGuards(t: ^testing.Test) {
+	// A cycle reached through a nested default must still be rejected in strict mode.
+	let cycle = "A=\${MISSING_999:-\${A}}\n"
+	let safe = Parse(cycle)
+	t.Assert(safe.Has("A"))
+	match ParseStrict(cycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject a cycle inside a nested default")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+
+	// Deeply nested defaults must hit the depth guard instead of overflowing.
+	let sb = StringBuilder.New()
+	sb.Append("DEEP=\${N0:-")
+	var i = 0
+	for i < 20 {
+		sb.Append("\${N")
+		sb.AppendI64(i + 1)
+		sb.Append(":-")
+		i += 1
+	}
+	sb.Append("leaf")
+	var j = 0
+	for j < 21 {
+		sb.Append("}")
+		j += 1
+	}
+	sb.Append("\n")
+	let deepSrc = sb.Build()
+	match ParseStrict(deepSrc) {
+		.Ok(_) => t.Fail("ParseStrict must reject deeply nested default expansion")
+		.Err(e) => t.Assert(e.Contains("depth"), e)
+	}
+	let safeDeep = Parse(deepSrc)
+	t.Assert(safeDeep.Has("DEEP"))
+}
+
 @Bench
 fun BenchDotenvParse(b: ^testing.Bench) {
 	let sb = StringBuilder.New()
