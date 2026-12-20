@@ -120,7 +120,11 @@ pub fun Parse(src: String) -> Map[String, String] {
 /// Reads and parses a `.env` file from disk.
 pub fun LoadFile(path: String) -> Map[String, String] ! String {
 	if !fs.Exists(path) { return .Err("dotenv: file not found: " + path) }
-	.Ok(Parse(fs.ReadText(path)))
+	let content = match fs.ReadText(path) {
+		.Ok(s) => s
+		.Err(e) => return .Err("dotenv: " + e.ToString())
+	}
+	.Ok(Parse(content))
 }
 
 /// Looks up `key` in the parsed `.env` map first, then process environment, then `fallback`.
