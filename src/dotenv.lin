@@ -348,6 +348,8 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 							if strict {
 								return .Err("dotenv: variable expansion depth limit exceeded in default value of " + varName)
 							}
+							// Non-strict: keep the literal default instead of silently dropping it.
+							sb.Append(defaultVal)
 						} else {
 							let defaultRes = ExpandValue(defaultVal, unescapeDouble, entries, resolved, visiting, depth + 1, strict)
 							match defaultRes {
