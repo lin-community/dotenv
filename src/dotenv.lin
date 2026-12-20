@@ -3,8 +3,33 @@
 import std.fs
 import std.os
 
+// Maximum nested `${VAR}` expansion depth to prevent stack/memory blowup on deep chains.
+const MAX_EXPAND_DEPTH: I64 = 16
+const BYTE_LF: U8 = 10
+const BYTE_CR: U8 = 13
+
+enum ValueQuoteKind {
+	Unquoted
+	SingleQuoted
+	DoubleQuoted
+}
+
+struct RawEntry {
+	key: String
+	raw: String
+	kind: ValueQuoteKind
+}
+
 fun IsSpaceByte(b: U8) -> Bool {
-	b == b' ' || b == b'\t' || b == b'\r'
+	b == b' ' || b == b'\t' || b == BYTE_CR
+}
+
+fun IsVarStartByte(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b == b'_'
+}
+
+fun IsVarContByte(b: U8) -> Bool {
+	IsVarStartByte(b) || b >= b'0' && b <= b'9'
 }
 
 fun TrimWs(s: String) -> String {
@@ -19,102 +44,355 @@ fun TrimWs(s: String) -> String {
 	s.Slice(start, end)
 }
 
-fun UnescapeDoubleQuoted(raw: String) -> String {
-	let sb = StringBuilder.New()
+fun SkipHorizontalWs(src: String, startPos: I64) -> I64 {
+	var p = startPos
+	let n = src.Len()
+	for p < n && IsSpaceByte(src.ByteAt(p)) {
+		p += 1
+	}
+	p
+}
+
+fun SkipToEndOfLine(src: String, startPos: I64) -> I64 {
+	var p = startPos
+	let n = src.Len()
+	for p < n && src.ByteAt(p) != BYTE_LF {
+		p += 1
+	}
+	if p < n && src.ByteAt(p) == BYTE_LF {
+		p += 1
+	}
+	p
+}
+
+fun HasExportPrefix(src: String, pos: I64) -> Bool {
+	let n = src.Len()
+	if pos + 7 > n { return false }
+	if src.Slice(pos, pos + 6) != "export" { return false }
+	let next = src.ByteAt(pos + 6)
+	next == b' ' || next == b'\t'
+}
+
+fun StripInlineComment(raw: String) -> String {
 	var i = 0
-	for i < raw.Len() {
+	let n = raw.Len()
+	for i < n {
+		if raw.ByteAt(i) == b'#' && i > 0 && IsSpaceByte(raw.ByteAt(i - 1)) {
+			return TrimWs(raw.Slice(0, i))
+		}
+		i += 1
+	}
+	TrimWs(raw)
+}
+
+// Single-pass scanner supporting `export ` prefix, multi-line single/double quotes, and inline comments.
+fun ScanEntries(src: String) -> struct(List[String], Map[String, RawEntry]) {
+	let order: List[String] = []
+	let entries: Map[String, RawEntry] = [:]
+	let n = src.Len()
+	var pos = 0
+
+	// Skip UTF-8 BOM if present.
+	if n >= 3 && src.ByteAt(0) == 0xEF as U8 && src.ByteAt(1) == 0xBB as U8 && src.ByteAt(2) == 0xBF as U8 {
+		pos = 3
+	}
+
+	for pos < n {
+		pos = SkipHorizontalWs(src, pos)
+		if pos >= n { break }
+		let ch = src.ByteAt(pos)
+		if ch == BYTE_LF {
+			pos += 1
+			continue
+		}
+		if ch == b'#' {
+			pos = SkipToEndOfLine(src, pos)
+			continue
+		}
+
+		if HasExportPrefix(src, pos) {
+			pos = SkipHorizontalWs(src, pos + 7)
+		}
+
+		let keyStart = pos
+		var eqPos = -1
+		for pos < n {
+			let b = src.ByteAt(pos)
+			if b == b'=' {
+				eqPos = pos
+				break
+			}
+			if b == BYTE_LF { break }
+			pos += 1
+		}
+		if eqPos <= keyStart {
+			pos = SkipToEndOfLine(src, pos)
+			continue
+		}
+		let key = TrimWs(src.Slice(keyStart, eqPos))
+		if key.Len() == 0 {
+			pos = SkipToEndOfLine(src, eqPos + 1)
+			continue
+		}
+
+		pos = SkipHorizontalWs(src, eqPos + 1)
+		if pos >= n || src.ByteAt(pos) == BYTE_LF {
+			if !entries.Has(key) {
+				order.Push(key)
+			}
+			entries.Set(key, RawEntry{ key: key; raw: ""; kind: .Unquoted })
+			if pos < n {
+				pos += 1
+			}
+			continue
+		}
+
+		let first = src.ByteAt(pos)
+		if first == b'"' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				let b = src.ByteAt(i)
+				if b == b'\\' && i + 1 < n {
+					i += 2
+					continue
+				}
+				if b == b'"' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			let rawVal = src.Slice(valStart, i)
+			if closed {
+				pos = SkipToEndOfLine(src, i + 1)
+			} else {
+				pos = n
+			}
+			if !entries.Has(key) {
+				order.Push(key)
+			}
+			entries.Set(key, RawEntry{ key: key; raw: rawVal; kind: .DoubleQuoted })
+		} else if first == b'\'' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				if src.ByteAt(i) == b'\'' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			let rawVal = src.Slice(valStart, i)
+			if closed {
+				pos = SkipToEndOfLine(src, i + 1)
+			} else {
+				pos = n
+			}
+			if !entries.Has(key) {
+				order.Push(key)
+			}
+			entries.Set(key, RawEntry{ key: key; raw: rawVal; kind: .SingleQuoted })
+		} else {
+			let valStart = pos
+			var i = pos
+			for i < n && src.ByteAt(i) != BYTE_LF {
+				i += 1
+			}
+			let rawVal = StripInlineComment(src.Slice(valStart, i))
+			pos = if i < n { i + 1 } else { n }
+			if !entries.Has(key) {
+				order.Push(key)
+			}
+			entries.Set(key, RawEntry{ key: key; raw: rawVal; kind: .Unquoted })
+		}
+	}
+
+	.(order, entries)
+}
+
+fun FindClosingBrace(s: String, startIdx: I64) -> I64 {
+	var i = startIdx
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == b'}' { return i }
+		i += 1
+	}
+	-1
+}
+
+fun FindDefaultSep(inner: String) -> I64 {
+	var i = 0
+	let n = inner.Len()
+	for i + 1 < n {
+		if inner.ByteAt(i) == b':' && inner.ByteAt(i + 1) == b'-' { return i }
+		i += 1
+	}
+	-1
+}
+
+fun LookupAndResolve(varName: String, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool) -> String ! String {
+	if resolved.Has(varName) { return .Ok(resolved.GetOr(varName, "")) }
+	if visiting.Has(varName) {
+		if strict { return .Err("dotenv: circular variable reference: " + varName) }
+		return .Ok("")
+	}
+	if depth >= MAX_EXPAND_DEPTH {
+		if strict {
+			return .Err("dotenv: variable expansion depth limit exceeded at " + varName)
+		}
+		return .Ok("")
+	}
+	if let .Some(entry) = entries.Get(varName) {
+		visiting.Add(varName)
+		let valRes = ResolveEntry(entry, entries, resolved, visiting, depth + 1, strict)
+		_ = visiting.Delete(varName)
+		match valRes {
+			.Ok(v) => {
+				resolved.Set(varName, v)
+				return .Ok(v)
+			}
+			.Err(e) => return .Err(e)
+		}
+	}
+	.Ok(os.Env(varName))
+}
+
+fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool) -> String ! String {
+	let sb = StringBuilder.New()
+	let n = raw.Len()
+	var chunkStart = 0
+	var i = 0
+
+	for i < n {
 		let b = raw.ByteAt(i)
-		if b == b'\\' && i + 1 < raw.Len() {
+		if unescapeDouble && b == b'\\' && i + 1 < n {
+			if i > chunkStart {
+				sb.Append(raw.Slice(chunkStart, i))
+			}
 			let nxt = raw.ByteAt(i + 1)
 			if nxt == b'n' {
-				sb.Append("\n")
+				sb.AppendByte(BYTE_LF)
 			} else if nxt == b'r' {
-				sb.Append("\r")
+				sb.AppendByte(BYTE_CR)
 			} else if nxt == b't' {
-				sb.Append("\t")
+				sb.AppendByte(b'\t')
 			} else if nxt == b'"' {
-				sb.Append("\"")
+				sb.AppendByte(b'"')
 			} else if nxt == b'\\' {
-				sb.Append("\\")
+				sb.AppendByte(b'\\')
+			} else if nxt == b'$' {
+				sb.AppendByte(b'$')
 			} else {
 				sb.Append(raw.Slice(i, i + 2))
 			}
 			i += 2
-		} else {
-			sb.Append(raw.Slice(i, i + 1))
-			i += 1
+			chunkStart = i
+			continue
 		}
-	}
-	sb.Build()
-}
 
-fun ParseValue(raw: String) -> String {
-	let v = TrimWs(raw)
-	if v.Len() == 0 { return "" }
-	let first = v.ByteAt(0)
-	if first == b'"' {
-		var i = 1
-		for i < v.Len() {
-			let b = v.ByteAt(i)
-			if b == b'\\' && i + 1 < v.Len() {
-				i += 2
+		if b == b'$' && i + 1 < n {
+			let nxt = raw.ByteAt(i + 1)
+			if nxt == b'{' {
+				let closeIdx = FindClosingBrace(raw, i + 2)
+				if closeIdx > i + 2 {
+					if i > chunkStart {
+						sb.Append(raw.Slice(chunkStart, i))
+					}
+					let inner = raw.Slice(i + 2, closeIdx)
+					let sepIdx = FindDefaultSep(inner)
+					let varName = if sepIdx >= 0 { inner.Slice(0, sepIdx) } else { inner }
+					let defaultVal = if sepIdx >= 0 { inner.Slice(sepIdx + 2, inner.Len()) } else { "" }
+					let expanded = match LookupAndResolve(varName, entries, resolved, visiting, depth, strict) {
+						.Ok(v) => v
+						.Err(e) => return .Err(e)
+					}
+					if sepIdx >= 0 && expanded.Len() == 0 {
+						sb.Append(defaultVal)
+					} else {
+						sb.Append(expanded)
+					}
+					i = closeIdx + 1
+					chunkStart = i
+					continue
+				}
+			} else if IsVarStartByte(nxt) {
+				if i > chunkStart {
+					sb.Append(raw.Slice(chunkStart, i))
+				}
+				var end = i + 2
+				for end < n && IsVarContByte(raw.ByteAt(end)) {
+					end += 1
+				}
+				let varName = raw.Slice(i + 1, end)
+				let expanded = match LookupAndResolve(varName, entries, resolved, visiting, depth, strict) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				sb.Append(expanded)
+				i = end
+				chunkStart = i
 				continue
 			}
-			if b == b'"' { return UnescapeDoubleQuoted(v.Slice(1, i)) }
-			i += 1
 		}
-		return UnescapeDoubleQuoted(v.Slice(1, v.Len()))
-	}
-	if first == b'\'' {
-		var i = 1
-		for i < v.Len() {
-			if v.ByteAt(i) == b'\'' { return v.Slice(1, i) }
-			i += 1
-		}
-		return v.Slice(1, v.Len())
-	}
-	// Strip inline `# comment` preceded by whitespace on unquoted values
-	var i = 0
-	for i < v.Len() {
-		if v.ByteAt(i) == b'#' && i > 0 && IsSpaceByte(v.ByteAt(i - 1)) {
-			return TrimWs(v.Slice(0, i))
-		}
+
 		i += 1
 	}
-	v
+
+	if chunkStart < n {
+		sb.Append(raw.Slice(chunkStart, n))
+	}
+	.Ok(sb.Build())
+}
+
+fun ResolveEntry(entry: RawEntry, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool) -> String ! String {
+	match entry.kind {
+		.SingleQuoted => .Ok(entry.raw)
+		.DoubleQuoted => ExpandValue(entry.raw, true, entries, resolved, visiting, depth, strict)
+		.Unquoted => ExpandValue(entry.raw, false, entries, resolved, visiting, depth, strict)
+	}
+}
+
+fun ParseInternal(src: String, strict: Bool) -> Map[String, String] ! String {
+	let scanned = ScanEntries(src)
+	let order = scanned.0
+	let entries = scanned.1
+	let resolved: Map[String, String] = [:]
+	let visiting: Set[String] = []
+
+	for key in order {
+		if resolved.Has(key) { continue }
+		if let .Some(entry) = entries.Get(key) {
+			visiting.Add(key)
+			let valRes = ResolveEntry(entry, entries, resolved, visiting, 0, strict)
+			_ = visiting.Delete(key)
+			match valRes {
+				.Ok(v) => resolved.Set(key, v)
+				.Err(e) => return .Err(e)
+			}
+		}
+	}
+
+	.Ok(resolved)
+}
+
+/// Parses `.env` formatted text into a `Map[String, String]`, returning an error on circular
+/// variable references or expansion depth overflow (`> 16`).
+pub fun ParseStrict(src: String) -> Map[String, String] ! String {
+	ParseInternal(src, true)
 }
 
 /// Parses `.env` formatted text into a `Map[String, String]`.
+///
+/// Supports `export ` prefixes, multi-line single/double quoted values, inline comments,
+/// and `${VAR}` / `${VAR:-default}` / `$VAR` expansion with cycle & depth protection.
 pub fun Parse(src: String) -> Map[String, String] {
-	let out: Map[String, String] = [:]
-	var pos = 0
-	for pos < src.Len() {
-		var nl = pos
-		for nl < src.Len() && src.ByteAt(nl) != 10 {
-			nl += 1
-		}
-		var line = TrimWs(src.Slice(pos, nl))
-		pos = nl + 1
-		if line.Len() == 0 || line.ByteAt(0) == b'#' { continue }
-		if line.StartsWith("export ") || line.StartsWith("export\t") {
-			line = TrimWs(line.Slice(7, line.Len()))
-		}
-		var eq = -1
-		var i = 0
-		for i < line.Len() {
-			if line.ByteAt(i) == b'=' {
-				eq = i
-				break
-			}
-			i += 1
-		}
-		if eq <= 0 { continue }
-		let key = TrimWs(line.Slice(0, eq))
-		if key.Len() == 0 { continue }
-		let val = ParseValue(line.Slice(eq + 1, line.Len()))
-		out.Set(key, val)
+	match ParseInternal(src, false) {
+		.Ok(m) => m
+		.Err(_) => [:]
 	}
-	out
 }
 
 /// Reads and parses a `.env` file from disk.
