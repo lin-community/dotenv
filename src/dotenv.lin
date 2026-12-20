@@ -213,21 +213,55 @@ fun ScanEntries(src: String) -> struct(List[String], Map[String, RawEntry]) {
 	.(order, entries)
 }
 
-fun FindClosingBrace(s: String, startIdx: I64) -> I64 {
+// Finds the `}` matching a `${` whose body starts at `startIdx`, accounting for nested `${...}`.
+fun FindClosingBrace(s: String, startIdx: I64, unescapeDouble: Bool) -> I64 {
 	var i = startIdx
 	let n = s.Len()
+	var nest = 0
 	for i < n {
-		if s.ByteAt(i) == b'}' { return i }
+		let b = s.ByteAt(i)
+		if unescapeDouble && b == b'\\' && i + 1 < n {
+			i += 2
+			continue
+		}
+		if b == b'$' && i + 1 < n && s.ByteAt(i + 1) == b'{' {
+			nest += 1
+			i += 2
+			continue
+		}
+		if b == b'}' {
+			if nest == 0 { return i }
+			nest -= 1
+		}
 		i += 1
 	}
 	-1
 }
 
-fun FindDefaultSep(inner: String) -> I64 {
+// Finds the first top-level `:-` separator, skipping any nested `${...}` default expressions.
+fun FindDefaultSep(inner: String, unescapeDouble: Bool) -> I64 {
 	var i = 0
 	let n = inner.Len()
-	for i + 1 < n {
-		if inner.ByteAt(i) == b':' && inner.ByteAt(i + 1) == b'-' { return i }
+	var nest = 0
+	for i < n {
+		let b = inner.ByteAt(i)
+		if unescapeDouble && b == b'\\' && i + 1 < n {
+			i += 2
+			continue
+		}
+		if b == b'$' && i + 1 < n && inner.ByteAt(i + 1) == b'{' {
+			nest += 1
+			i += 2
+			continue
+		}
+		if b == b'}' && nest > 0 {
+			nest -= 1
+			i += 1
+			continue
+		}
+		if nest == 0 && b == b':' && i + 1 < n && inner.ByteAt(i + 1) == b'-' {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -296,13 +330,13 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 		if b == b'$' && i + 1 < n {
 			let nxt = raw.ByteAt(i + 1)
 			if nxt == b'{' {
-				let closeIdx = FindClosingBrace(raw, i + 2)
+				let closeIdx = FindClosingBrace(raw, i + 2, unescapeDouble)
 				if closeIdx > i + 2 {
 					if i > chunkStart {
 						sb.Append(raw.Slice(chunkStart, i))
 					}
 					let inner = raw.Slice(i + 2, closeIdx)
-					let sepIdx = FindDefaultSep(inner)
+					let sepIdx = FindDefaultSep(inner, unescapeDouble)
 					let varName = if sepIdx >= 0 { inner.Slice(0, sepIdx) } else { inner }
 					let defaultVal = if sepIdx >= 0 { inner.Slice(sepIdx + 2, inner.Len()) } else { "" }
 					let expanded = match LookupAndResolve(varName, entries, resolved, visiting, depth, strict) {
@@ -310,7 +344,17 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 						.Err(e) => return .Err(e)
 					}
 					if sepIdx >= 0 && expanded.Len() == 0 {
-						sb.Append(defaultVal)
+						if depth + 1 >= MAX_EXPAND_DEPTH {
+							if strict {
+								return .Err("dotenv: variable expansion depth limit exceeded in default value of " + varName)
+							}
+						} else {
+							let defaultRes = ExpandValue(defaultVal, unescapeDouble, entries, resolved, visiting, depth + 1, strict)
+							match defaultRes {
+								.Ok(v) => sb.Append(v)
+								.Err(e) => return .Err(e)
+							}
+						}
 					} else {
 						sb.Append(expanded)
 					}
