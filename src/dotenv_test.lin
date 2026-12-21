@@ -37,17 +37,8 @@ fun TestParseQuotesAndEscapes(t: ^testing.Test) {
 fun TestParseMultilineDoubleAndSingleQuotes(t: ^testing.Test) {
 	let src = "PRIVATE_KEY=\"-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----\" # comment after closing quote\nRAW_MULTI='lineA\n\${NO_EXPAND}\nlineB'\nAFTER=ok\n"
 	let env = Parse(src)
-	t.Equal(env.GetOr("PRIVATE_KEY", ""), """
-		-----BEGIN KEY-----
-		line1
-		line2
-		-----END KEY-----
-		""")
-	t.Equal(env.GetOr("RAW_MULTI", ""), """
-		lineA
-		\${NO_EXPAND}
-		lineB
-		""")
+	t.Equal(env.GetOr("PRIVATE_KEY", ""), "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----")
+	t.Equal(env.GetOr("RAW_MULTI", ""), "lineA\n\${NO_EXPAND}\nlineB")
 	t.Equal(env.GetOr("AFTER", ""), "ok")
 }
 
@@ -132,6 +123,38 @@ fun TestLoadFileAndGetOr(t: ^testing.Test) {
 	t.Equal(GetOr(env, "PORT", "8080"), "3000")
 	t.Equal(GetOr(env, "LIN_TEST_UNSET_KEY_999", "fallback"), "fallback")
 	_ = fs.Remove(p)
+}
+
+@Test
+fun TestLoadFileStrictErrors(t: ^testing.Test) {
+	_ = fs.EnsureDir(".lin/tmp")
+
+	let cyclePath = ".lin/tmp/cycle.env"
+	_ = fs.WriteText(cyclePath, "A=\${B}\nB=\${A}\n")
+	match LoadFile(cyclePath) {
+		.Ok(_) => t.Fail("LoadFile must return Err for cyclic variable references")
+		.Err(e) => t.Assert(e.Contains("circular"), "expected circular error, got: " + e)
+	}
+	_ = fs.Remove(cyclePath)
+
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 20 {
+		sb.Append("V")
+		sb.AppendI64(i)
+		sb.Append("=\${V")
+		sb.AppendI64(i + 1)
+		sb.Append("}\n")
+		i += 1
+	}
+	sb.Append("V20=leaf\n")
+	let deepPath = ".lin/tmp/deep.env"
+	_ = fs.WriteText(deepPath, sb.Build())
+	match LoadFile(deepPath) {
+		.Ok(_) => t.Fail("LoadFile must return Err for expansion depth overflow")
+		.Err(e) => t.Assert(e.Contains("depth"), "expected depth error, got: " + e)
+	}
+	_ = fs.Remove(deepPath)
 }
 
 @Test

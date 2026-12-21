@@ -430,10 +430,14 @@ pub fun ParseStrict(src: String) -> Map[String, String] ! String {
 	ParseInternal(src, true)
 }
 
-/// Parses `.env` formatted text into a `Map[String, String]`.
+/// Legacy lenient parser: parses `.env` formatted text into a `Map[String, String]`.
 ///
 /// Supports `export ` prefixes, multi-line single/double quoted values, inline comments,
-/// and `${VAR}` / `${VAR:-default}` / `$VAR` expansion with cycle & depth protection.
+/// and `${VAR}` / `${VAR:-default}` / `$VAR` expansion.
+///
+/// This API is non-strict: circular variable references and expansion depth overflow
+/// (`> 16`) are swallowed and resolved best-effort, returning a partial map (or an empty
+/// map on a top-level error) instead of an error. Prefer `ParseStrict` or `LoadFile`.
 pub fun Parse(src: String) -> Map[String, String] {
 	match ParseInternal(src, false) {
 		.Ok(m) => m
@@ -441,14 +445,17 @@ pub fun Parse(src: String) -> Map[String, String] {
 	}
 }
 
-/// Reads and parses a `.env` file from disk.
+/// Reads and parses a `.env` file from disk using the strict parser.
+///
+/// Returns `.Err` when the file is missing or unreadable, or when `ParseStrict` reports
+/// a circular variable reference or expansion depth overflow.
 pub fun LoadFile(path: String) -> Map[String, String] ! String {
 	if !fs.Exists(path) { return .Err("dotenv: file not found: " + path) }
 	let content = match fs.ReadText(path) {
 		.Ok(s) => s
 		.Err(e) => return .Err("dotenv: " + e.ToString())
 	}
-	.Ok(Parse(content))
+	ParseStrict(content)
 }
 
 /// Looks up `key` in the parsed `.env` map first, then process environment, then `fallback`.
