@@ -214,6 +214,100 @@ fun TestNestedExpansionGuards(t: ^testing.Test) {
 	t.Assert(safeDeep.Has("DEEP"))
 }
 
+@Test
+fun TestDotenvBillionLaughsExpansionBounded(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	sb.Append("V0=")
+	var k = 0
+	for k < 128 {
+		sb.Append("a")
+		k += 1
+	}
+	sb.Append("\n")
+	var i = 1
+	for i <= 15 {
+		sb.Append("V")
+		sb.AppendI64(i)
+		sb.Append("=\${V")
+		sb.AppendI64(i - 1)
+		sb.Append("}\${V")
+		sb.AppendI64(i - 1)
+		sb.Append("}\n")
+		i += 1
+	}
+	let src = sb.Build()
+	match ParseStrict(src) {
+		.Ok(_) => t.Fail("ParseStrict must reject exponential expansion exceeding size limit")
+		.Err(e) => t.Equal(e, "dotenv: expanded value exceeds size limit")
+	}
+	let lenient = Parse(src)
+	t.Assert(lenient.Has("V0"), "lenient Parse should still return parsed keys")
+	t.Assert(lenient.GetOr("V15", "").Len() <= 1_048_576, "lenient expansion must stay bounded")
+}
+
+@Test
+fun TestDotenvSequentialReassignmentExpansion(t: ^testing.Test) {
+	let src = "A=1\nA=\${A}:2\n"
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("A", ""), "1:2")
+	let lenient = Parse(src)
+	t.Equal(lenient.GetOr("A", ""), "1:2")
+
+	let chained = "A=1\nA=\${A}:2\nA=\${A}:3\n"
+	let envChained: Map[String, String] = match ParseStrict(chained) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(envChained.GetOr("A", ""), "1:2:3")
+}
+
+@Test
+fun TestDotenvParseStrictRejectsMalformedLines(t: ^testing.Test) {
+	let missingEq = "NO_EQUALS_LINE\n"
+	match ParseStrict(missingEq) {
+		.Ok(_) => t.Fail("ParseStrict must reject a non-comment line missing '='")
+		.Err(e) => t.Assert(e.Contains("missing '='"), "expected missing '=' error, got: " + e)
+	}
+
+	let unclosedDouble = "A=\"unterminated\n"
+	match ParseStrict(unclosedDouble) {
+		.Ok(_) => t.Fail("ParseStrict must reject an unclosed double-quoted value")
+		.Err(e) => t.Assert(e.Contains("unterminated"), "expected unterminated quote error, got: " + e)
+	}
+
+	let unclosedSingle = "A='unterminated\n"
+	match ParseStrict(unclosedSingle) {
+		.Ok(_) => t.Fail("ParseStrict must reject an unclosed single-quoted value")
+		.Err(e) => t.Assert(e.Contains("unterminated"), "expected unterminated quote error, got: " + e)
+	}
+
+	let emptyKey = "=value\n"
+	match ParseStrict(emptyKey) {
+		.Ok(_) => t.Fail("ParseStrict must reject an empty variable name")
+		.Err(e) => t.Assert(e.Contains("invalid variable name"), "expected invalid variable name error, got: " + e)
+	}
+
+	let invalidKey = "1BAD=value\n"
+	match ParseStrict(invalidKey) {
+		.Ok(_) => t.Fail("ParseStrict must reject an invalid variable name")
+		.Err(e) => t.Assert(e.Contains("invalid variable name"), "expected invalid variable name error, got: " + e)
+	}
+
+	// Lenient Parse keeps accepting/skipping malformed lines.
+	let lenient = Parse("NO_EQUALS_LINE\nVALID=ok\n=ignored\n1BAD=still_accepted\n")
+	t.Equal(lenient.GetOr("VALID", ""), "ok")
+	t.Equal(lenient.GetOr("1BAD", ""), "still_accepted")
+}
+
 @Bench
 fun BenchDotenvParse(b: ^testing.Bench) {
 	let sb = StringBuilder.New()
