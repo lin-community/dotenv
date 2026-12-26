@@ -10,6 +10,7 @@ fun TestParseBasicAndComments(t: ^testing.Test) {
 		APP_NAME = lin-demo
 		PORT=8080 # inline comment
 		export DEBUG = true
+		export	LOG_LEVEL=info
 		EMPTY=
 		URL=https://example.com#anchor
 		"""
@@ -17,17 +18,86 @@ fun TestParseBasicAndComments(t: ^testing.Test) {
 	t.Equal(env.GetOr("APP_NAME", ""), "lin-demo")
 	t.Equal(env.GetOr("PORT", ""), "8080")
 	t.Equal(env.GetOr("DEBUG", ""), "true")
+	t.Equal(env.GetOr("LOG_LEVEL", ""), "info")
 	t.Equal(env.GetOr("EMPTY", "x"), "")
 	t.Equal(env.GetOr("URL", ""), "https://example.com#anchor")
 }
 
 @Test
 fun TestParseQuotesAndEscapes(t: ^testing.Test) {
-	let src = "DOUBLE=\"hello\\nworld\\t!\"\r\nSINGLE='keep # literal \\n'\r\nQUOTED_HASH=\"a # b\" # trailing\r\n"
+	let src = "DOUBLE=\"hello\\nworld\\t!\"\r\nSINGLE='keep # literal \\n'\r\nQUOTED_HASH=\"a # b\" # trailing\r\nESCAPED_DOLLAR=\"cost \\$50 and \\\${HOST}\"\r\n"
 	let env = Parse(src)
 	t.Equal(env.GetOr("DOUBLE", ""), "hello\nworld\t!")
 	t.Equal(env.GetOr("SINGLE", ""), "keep # literal \\n")
 	t.Equal(env.GetOr("QUOTED_HASH", ""), "a # b")
+	t.Equal(env.GetOr("ESCAPED_DOLLAR", ""), "cost $50 and \${HOST}")
+}
+
+@Test
+fun TestParseMultilineDoubleAndSingleQuotes(t: ^testing.Test) {
+	let src = "PRIVATE_KEY=\"-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----\" # comment after closing quote\nRAW_MULTI='lineA\n\${NO_EXPAND}\nlineB'\nAFTER=ok\n"
+	let env = Parse(src)
+	t.Equal(env.GetOr("PRIVATE_KEY", ""), "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----")
+	t.Equal(env.GetOr("RAW_MULTI", ""), "lineA\n\${NO_EXPAND}\nlineB")
+	t.Equal(env.GetOr("AFTER", ""), "ok")
+}
+
+@Test
+fun TestVariableExpansionAndDefaults(t: ^testing.Test) {
+	let src = "HOST=127.0.0.1\nPORT=5432\nDSN=\"postgres://\${HOST}:\${PORT}/app\"\nSHORT_REF=$HOST:$PORT\nFORWARD_REF=\${LATER_KEY}/v1\nLATER_KEY=api\nWITH_DEFAULT=\${MISSING_VAR_9999:-fallback_val}\nSINGLE_NO_EXPAND='\${HOST}:\${PORT}'\n"
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("DSN", ""), "postgres://127.0.0.1:5432/app")
+	t.Equal(env.GetOr("SHORT_REF", ""), "127.0.0.1:5432")
+	t.Equal(env.GetOr("FORWARD_REF", ""), "api/v1")
+	t.Equal(env.GetOr("WITH_DEFAULT", ""), "fallback_val")
+	t.Equal(env.GetOr("SINGLE_NO_EXPAND", ""), "\${HOST}:\${PORT}")
+}
+
+@Test
+fun TestCycleDetectionAndDepthLimit(t: ^testing.Test) {
+	// Direct self-cycle
+	let selfCycle = "A=\${A}\n"
+	let safeSelf = Parse(selfCycle)
+	t.Equal(safeSelf.GetOr("A", "x"), "")
+	match ParseStrict(selfCycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject self-referencing variable")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+
+	// Mutual A -> B -> A cycle
+	let mutualCycle = "A=\${B}\nB=\${A}\n"
+	let safeMutual = Parse(mutualCycle)
+	t.Assert(safeMutual.Has("A") && safeMutual.Has("B"))
+	match ParseStrict(mutualCycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject mutual cycle")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+
+	// Deep chain exceeding MAX_EXPAND_DEPTH (16)
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 20 {
+		sb.Append("V")
+		sb.AppendI64(i)
+		sb.Append("=\${V")
+		sb.AppendI64(i + 1)
+		sb.Append("}\n")
+		i += 1
+	}
+	sb.Append("V20=leaf\n")
+	let deepSrc = sb.Build()
+	let safeDeep = Parse(deepSrc)
+	t.Assert(safeDeep.Has("V0"))
+	match ParseStrict(deepSrc) {
+		.Ok(_) => t.Fail("ParseStrict must reject chain exceeding expansion depth limit")
+		.Err(e) => t.Assert(e.Contains("depth"), e)
+	}
 }
 
 @Test
@@ -53,4 +123,205 @@ fun TestLoadFileAndGetOr(t: ^testing.Test) {
 	t.Equal(GetOr(env, "PORT", "8080"), "3000")
 	t.Equal(GetOr(env, "LIN_TEST_UNSET_KEY_999", "fallback"), "fallback")
 	_ = fs.Remove(p)
+}
+
+@Test
+fun TestLoadFileStrictErrors(t: ^testing.Test) {
+	_ = fs.EnsureDir(".lin/tmp")
+
+	let cyclePath = ".lin/tmp/cycle.env"
+	_ = fs.WriteText(cyclePath, "A=\${B}\nB=\${A}\n")
+	match LoadFile(cyclePath) {
+		.Ok(_) => t.Fail("LoadFile must return Err for cyclic variable references")
+		.Err(e) => t.Assert(e.Contains("circular"), "expected circular error, got: " + e)
+	}
+	_ = fs.Remove(cyclePath)
+
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 20 {
+		sb.Append("V")
+		sb.AppendI64(i)
+		sb.Append("=\${V")
+		sb.AppendI64(i + 1)
+		sb.Append("}\n")
+		i += 1
+	}
+	sb.Append("V20=leaf\n")
+	let deepPath = ".lin/tmp/deep.env"
+	_ = fs.WriteText(deepPath, sb.Build())
+	match LoadFile(deepPath) {
+		.Ok(_) => t.Fail("LoadFile must return Err for expansion depth overflow")
+		.Err(e) => t.Assert(e.Contains("depth"), "expected depth error, got: " + e)
+	}
+	_ = fs.Remove(deepPath)
+}
+
+@Test
+fun TestNestedVariableExpansion(t: ^testing.Test) {
+	let src = "HOST=app.local\nPORT=8080\nFALLBACK=backup.local\nA=\${MISSING_A:-\${HOST}}\nB=\${MISSING_B:-\${MISSING_C:-deep_default}}\nC=\${HOST:-\${FALLBACK}}\nD=\${MISSING_D:-$HOST:$PORT}\nE=\"https://\${MISSING_HOST:-\${FALLBACK}}:\${MISSING_PORT:-8080}/api\"\nF=\${MISSING_F:-\${MISSING_G:-\${HOST}}}\nG=prefix-\${MISSING_G:-\${MISSING_H:-mid}}-\${PORT}-suffix\nH=\${MISSING_H:-\${HOST:-nested_ignored}}\n"
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("A", ""), "app.local")
+	t.Equal(env.GetOr("B", ""), "deep_default")
+	t.Equal(env.GetOr("C", ""), "app.local")
+	t.Equal(env.GetOr("D", ""), "app.local:8080")
+	t.Equal(env.GetOr("E", ""), "https://backup.local:8080/api")
+	t.Equal(env.GetOr("F", ""), "app.local")
+	t.Equal(env.GetOr("G", ""), "prefix-mid-8080-suffix")
+	t.Equal(env.GetOr("H", ""), "app.local")
+}
+
+@Test
+fun TestNestedExpansionGuards(t: ^testing.Test) {
+	// A cycle reached through a nested default must still be rejected in strict mode.
+	let cycle = "A=\${MISSING_999:-\${A}}\n"
+	let safe = Parse(cycle)
+	t.Assert(safe.Has("A"))
+	match ParseStrict(cycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject a cycle inside a nested default")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+
+	// Deeply nested defaults must hit the depth guard instead of overflowing.
+	let sb = StringBuilder.New()
+	sb.Append("DEEP=\${N0:-")
+	var i = 0
+	for i < 20 {
+		sb.Append("\${N")
+		sb.AppendI64(i + 1)
+		sb.Append(":-")
+		i += 1
+	}
+	sb.Append("leaf")
+	var j = 0
+	for j < 21 {
+		sb.Append("}")
+		j += 1
+	}
+	sb.Append("\n")
+	let deepSrc = sb.Build()
+	match ParseStrict(deepSrc) {
+		.Ok(_) => t.Fail("ParseStrict must reject deeply nested default expansion")
+		.Err(e) => t.Assert(e.Contains("depth"), e)
+	}
+	let safeDeep = Parse(deepSrc)
+	t.Assert(safeDeep.Has("DEEP"))
+}
+
+@Test
+fun TestDotenvBillionLaughsExpansionBounded(t: ^testing.Test) {
+	let sb = StringBuilder.New()
+	sb.Append("V0=")
+	var k = 0
+	for k < 128 {
+		sb.Append("a")
+		k += 1
+	}
+	sb.Append("\n")
+	var i = 1
+	for i <= 15 {
+		sb.Append("V")
+		sb.AppendI64(i)
+		sb.Append("=\${V")
+		sb.AppendI64(i - 1)
+		sb.Append("}\${V")
+		sb.AppendI64(i - 1)
+		sb.Append("}\n")
+		i += 1
+	}
+	let src = sb.Build()
+	match ParseStrict(src) {
+		.Ok(_) => t.Fail("ParseStrict must reject exponential expansion exceeding size limit")
+		.Err(e) => t.Equal(e, "dotenv: expanded value exceeds size limit")
+	}
+	let lenient = Parse(src)
+	t.Assert(lenient.Has("V0"), "lenient Parse should still return parsed keys")
+	t.Assert(lenient.GetOr("V15", "").Len() <= 1_048_576, "lenient expansion must stay bounded")
+}
+
+@Test
+fun TestDotenvSequentialReassignmentExpansion(t: ^testing.Test) {
+	let src = "A=1\nA=\${A}:2\n"
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("A", ""), "1:2")
+	let lenient = Parse(src)
+	t.Equal(lenient.GetOr("A", ""), "1:2")
+
+	let chained = "A=1\nA=\${A}:2\nA=\${A}:3\n"
+	let envChained: Map[String, String] = match ParseStrict(chained) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(envChained.GetOr("A", ""), "1:2:3")
+}
+
+@Test
+fun TestDotenvParseStrictRejectsMalformedLines(t: ^testing.Test) {
+	let missingEq = "NO_EQUALS_LINE\n"
+	match ParseStrict(missingEq) {
+		.Ok(_) => t.Fail("ParseStrict must reject a non-comment line missing '='")
+		.Err(e) => t.Assert(e.Contains("missing '='"), "expected missing '=' error, got: " + e)
+	}
+
+	let unclosedDouble = "A=\"unterminated\n"
+	match ParseStrict(unclosedDouble) {
+		.Ok(_) => t.Fail("ParseStrict must reject an unclosed double-quoted value")
+		.Err(e) => t.Assert(e.Contains("unterminated"), "expected unterminated quote error, got: " + e)
+	}
+
+	let unclosedSingle = "A='unterminated\n"
+	match ParseStrict(unclosedSingle) {
+		.Ok(_) => t.Fail("ParseStrict must reject an unclosed single-quoted value")
+		.Err(e) => t.Assert(e.Contains("unterminated"), "expected unterminated quote error, got: " + e)
+	}
+
+	let emptyKey = "=value\n"
+	match ParseStrict(emptyKey) {
+		.Ok(_) => t.Fail("ParseStrict must reject an empty variable name")
+		.Err(e) => t.Assert(e.Contains("invalid variable name"), "expected invalid variable name error, got: " + e)
+	}
+
+	let invalidKey = "1BAD=value\n"
+	match ParseStrict(invalidKey) {
+		.Ok(_) => t.Fail("ParseStrict must reject an invalid variable name")
+		.Err(e) => t.Assert(e.Contains("invalid variable name"), "expected invalid variable name error, got: " + e)
+	}
+
+	// Lenient Parse keeps accepting/skipping malformed lines.
+	let lenient = Parse("NO_EQUALS_LINE\nVALID=ok\n=ignored\n1BAD=still_accepted\n")
+	t.Equal(lenient.GetOr("VALID", ""), "ok")
+	t.Equal(lenient.GetOr("1BAD", ""), "still_accepted")
+}
+
+@Bench
+fun BenchDotenvParse(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("BASE_HOST=db.internal\nBASE_PORT=5432\n")
+	var i = 0
+	for i < 32 {
+		sb.Append("export SERVICE_")
+		sb.AppendI64(i)
+		sb.Append("=\"postgres://\${BASE_HOST}:\${BASE_PORT}/svc_")
+		sb.AppendI64(i)
+		sb.Append("\" # service entry\n")
+		i += 1
+	}
+	let payload = sb.Build()
+	b.SetBytes(payload.Len())
+	b.Iter(() => { b.Keep(Parse(payload)) })
 }
