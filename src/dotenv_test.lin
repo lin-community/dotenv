@@ -35,7 +35,17 @@ fun TestParseQuotesAndEscapes(t: ^testing.Test) {
 
 @Test
 fun TestParseMultilineDoubleAndSingleQuotes(t: ^testing.Test) {
-	let src = "PRIVATE_KEY=\"-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----\" # comment after closing quote\nRAW_MULTI='lineA\n\${NO_EXPAND}\nlineB'\nAFTER=ok\n"
+	let src = #"""
+		PRIVATE_KEY="-----BEGIN KEY-----
+		line1
+		line2
+		-----END KEY-----" # comment after closing quote
+		RAW_MULTI='lineA
+		${NO_EXPAND}
+		lineB'
+		AFTER=ok
+
+		"""#
 	let env = Parse(src)
 	t.Equal(env.GetOr("PRIVATE_KEY", ""), "-----BEGIN KEY-----\nline1\nline2\n-----END KEY-----")
 	t.Equal(env.GetOr("RAW_MULTI", ""), "lineA\n\${NO_EXPAND}\nlineB")
@@ -44,7 +54,17 @@ fun TestParseMultilineDoubleAndSingleQuotes(t: ^testing.Test) {
 
 @Test
 fun TestVariableExpansionAndDefaults(t: ^testing.Test) {
-	let src = "HOST=127.0.0.1\nPORT=5432\nDSN=\"postgres://\${HOST}:\${PORT}/app\"\nSHORT_REF=$HOST:$PORT\nFORWARD_REF=\${LATER_KEY}/v1\nLATER_KEY=api\nWITH_DEFAULT=\${MISSING_VAR_9999:-fallback_val}\nSINGLE_NO_EXPAND='\${HOST}:\${PORT}'\n"
+	let src = #"""
+		HOST=127.0.0.1
+		PORT=5432
+		DSN="postgres://${HOST}:${PORT}/app"
+		SHORT_REF=$HOST:$PORT
+		FORWARD_REF=${LATER_KEY}/v1
+		LATER_KEY=api
+		WITH_DEFAULT=${MISSING_VAR_9999:-fallback_val}
+		SINGLE_NO_EXPAND='${HOST}:${PORT}'
+
+		"""#
 	let env: Map[String, String] = match ParseStrict(src) {
 		.Ok(m) => m
 		.Err(e) => {
@@ -56,7 +76,7 @@ fun TestVariableExpansionAndDefaults(t: ^testing.Test) {
 	t.Equal(env.GetOr("SHORT_REF", ""), "127.0.0.1:5432")
 	t.Equal(env.GetOr("FORWARD_REF", ""), "api/v1")
 	t.Equal(env.GetOr("WITH_DEFAULT", ""), "fallback_val")
-	t.Equal(env.GetOr("SINGLE_NO_EXPAND", ""), "\${HOST}:\${PORT}")
+	t.Equal(env.GetOr("SINGLE_NO_EXPAND", ""), #"${HOST}:${PORT}"#)
 }
 
 @Test
@@ -71,7 +91,7 @@ fun TestCycleDetectionAndDepthLimit(t: ^testing.Test) {
 	}
 
 	// Mutual A -> B -> A cycle
-	let mutualCycle = "A=\${B}\nB=\${A}\n"
+	let mutualCycle = #"A=${B}\#nB=${A}\#n"#
 	let safeMutual = Parse(mutualCycle)
 	t.Assert(safeMutual.Has("A") && safeMutual.Has("B"))
 	match ParseStrict(mutualCycle) {
@@ -130,7 +150,7 @@ fun TestLoadFileStrictErrors(t: ^testing.Test) {
 	_ = fs.EnsureDir(".lin/tmp")
 
 	let cyclePath = ".lin/tmp/cycle.env"
-	_ = fs.WriteText(cyclePath, "A=\${B}\nB=\${A}\n")
+	_ = fs.WriteText(cyclePath, #"A=${B}\#nB=${A}\#n"#)
 	match LoadFile(cyclePath) {
 		.Ok(_) => t.Fail("LoadFile must return Err for cyclic variable references")
 		.Err(e) => t.Assert(e.Contains("circular"), "expected circular error, got: " + e)
@@ -159,7 +179,20 @@ fun TestLoadFileStrictErrors(t: ^testing.Test) {
 
 @Test
 fun TestNestedVariableExpansion(t: ^testing.Test) {
-	let src = "HOST=app.local\nPORT=8080\nFALLBACK=backup.local\nA=\${MISSING_A:-\${HOST}}\nB=\${MISSING_B:-\${MISSING_C:-deep_default}}\nC=\${HOST:-\${FALLBACK}}\nD=\${MISSING_D:-$HOST:$PORT}\nE=\"https://\${MISSING_HOST:-\${FALLBACK}}:\${MISSING_PORT:-8080}/api\"\nF=\${MISSING_F:-\${MISSING_G:-\${HOST}}}\nG=prefix-\${MISSING_G:-\${MISSING_H:-mid}}-\${PORT}-suffix\nH=\${MISSING_H:-\${HOST:-nested_ignored}}\n"
+	let src = #"""
+		HOST=app.local
+		PORT=8080
+		FALLBACK=backup.local
+		A=${MISSING_A:-${HOST}}
+		B=${MISSING_B:-${MISSING_C:-deep_default}}
+		C=${HOST:-${FALLBACK}}
+		D=${MISSING_D:-$HOST:$PORT}
+		E="https://${MISSING_HOST:-${FALLBACK}}:${MISSING_PORT:-8080}/api"
+		F=${MISSING_F:-${MISSING_G:-${HOST}}}
+		G=prefix-${MISSING_G:-${MISSING_H:-mid}}-${PORT}-suffix
+		H=${MISSING_H:-${HOST:-nested_ignored}}
+
+		"""#
 	let env: Map[String, String] = match ParseStrict(src) {
 		.Ok(m) => m
 		.Err(e) => {
@@ -180,7 +213,7 @@ fun TestNestedVariableExpansion(t: ^testing.Test) {
 @Test
 fun TestNestedExpansionGuards(t: ^testing.Test) {
 	// A cycle reached through a nested default must still be rejected in strict mode.
-	let cycle = "A=\${MISSING_999:-\${A}}\n"
+	let cycle = #"A=${MISSING_999:-${A}}\#n"#
 	let safe = Parse(cycle)
 	t.Assert(safe.Has("A"))
 	match ParseStrict(cycle) {
@@ -259,7 +292,7 @@ fun TestDotenvSequentialReassignmentExpansion(t: ^testing.Test) {
 	let lenient = Parse(src)
 	t.Equal(lenient.GetOr("A", ""), "1:2")
 
-	let chained = "A=1\nA=\${A}:2\nA=\${A}:3\n"
+	let chained = #"A=1\#nA=${A}:2\#nA=${A}:3\#n"#
 	let envChained: Map[String, String] = match ParseStrict(chained) {
 		.Ok(m) => m
 		.Err(e) => {
@@ -316,12 +349,12 @@ fun BenchDotenvParse(b: ^testing.Bench) {
 	for i < 32 {
 		sb.Append("export SERVICE_")
 		sb.AppendI64(i)
-		sb.Append("=\"postgres://\${BASE_HOST}:\${BASE_PORT}/svc_")
+		sb.Append(#"="postgres://${BASE_HOST}:${BASE_PORT}/svc_"#)
 		sb.AppendI64(i)
 		sb.Append("\" # service entry\n")
 		i += 1
 	}
 	let payload = sb.Build()
 	b.SetBytes(payload.Len())
-	b.Iter(() => { b.Keep(Parse(payload)) })
+	b.Iter { => b.Keep(Parse(payload)) }
 }

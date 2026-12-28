@@ -35,8 +35,12 @@ struct ExpansionBudget {
 
 def ExpansionBudget {
 	fun Charge(var self, n: I64) -> Bool {
-		if self.exceeded { return false }
-		if n < 0 { return false }
+		if self.exceeded {
+			return false
+		}
+		if n < 0 {
+			return false
+		}
 		if self.totalBytes > MAX_TOTAL_EXPANDED_BYTES - n {
 			self.exceeded = true
 			return false
@@ -55,20 +59,26 @@ fun IsSpaceByte(b: U8) -> Bool {
 }
 
 fun IsVarStartByte(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b == b'_'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
 }
 
 fun IsVarContByte(b: U8) -> Bool {
-	IsVarStartByte(b) || b >= b'0' && b <= b'9'
+	IsVarStartByte(b) || (b >= b'0' && b <= b'9')
 }
 
 fun IsValidVarName(name: String) -> Bool {
 	let n = name.Len()
-	if n == 0 { return false }
-	if !IsVarStartByte(name.ByteAt(0)) { return false }
+	if n == 0 {
+		return false
+	}
+	if !IsVarStartByte(name.ByteAt(0)) {
+		return false
+	}
 	var i = 1
 	for i < n {
-		if !IsVarContByte(name.ByteAt(i)) { return false }
+		if !IsVarContByte(name.ByteAt(i)) {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -109,8 +119,12 @@ fun SkipToEndOfLine(src: String, startPos: I64) -> I64 {
 
 fun HasExportPrefix(src: String, pos: I64) -> Bool {
 	let n = src.Len()
-	if pos + 7 > n { return false }
-	if src.Slice(pos, pos + 6) != "export" { return false }
+	if pos + 7 > n {
+		return false
+	}
+	if src.Slice(pos, pos + 6) != "export" {
+		return false
+	}
 	let next = src.ByteAt(pos + 6)
 	next == b' ' || next == b'\t'
 }
@@ -141,7 +155,9 @@ fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 
 	for pos < n {
 		pos = SkipHorizontalWs(src, pos)
-		if pos >= n { break }
+		if pos >= n {
+			break
+		}
 		let ch = src.ByteAt(pos)
 		if ch == BYTE_LF {
 			pos += 1
@@ -164,17 +180,23 @@ fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 				eqPos = pos
 				break
 			}
-			if b == BYTE_LF { break }
+			if b == BYTE_LF {
+				break
+			}
 			pos += 1
 		}
 		if eqPos < 0 {
-			if strict { return .Err("dotenv: invalid line: missing '='") }
+			if strict {
+				return .Err("dotenv: invalid line: missing '='")
+			}
 			pos = SkipToEndOfLine(src, pos)
 			continue
 		}
 		let key = TrimWs(src.Slice(keyStart, eqPos))
 		if key.Len() == 0 {
-			if strict { return .Err("dotenv: invalid variable name: empty key") }
+			if strict {
+				return .Err("dotenv: invalid variable name: empty key")
+			}
 			pos = SkipToEndOfLine(src, eqPos + 1)
 			continue
 		}
@@ -279,7 +301,9 @@ fun FindClosingBrace(s: String, startIdx: I64, unescapeDouble: Bool) -> I64 {
 			continue
 		}
 		if b == b'}' {
-			if nest == 0 { return i }
+			if nest == 0 {
+				return i
+			}
 			nest -= 1
 		}
 		i += 1
@@ -316,10 +340,22 @@ fun FindDefaultSep(inner: String, unescapeDouble: Bool) -> I64 {
 	-1
 }
 
-fun LookupAndResolve(varName: String, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool, budget: ^ExpansionBudget) -> String ! String {
-	if resolved.Has(varName) { return .Ok(resolved.GetOr(varName, "")) }
+fun LookupAndResolve(
+	varName: String,
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	visiting: Set[String],
+	depth: I64,
+	strict: Bool,
+	budget: ^ExpansionBudget,
+) -> String ! String {
+	if resolved.Has(varName) {
+		return .Ok(resolved.GetOr(varName, ""))
+	}
 	if visiting.Has(varName) {
-		if strict { return .Err("dotenv: circular variable reference: " + varName) }
+		if strict {
+			return .Err("dotenv: circular variable reference: " + varName)
+		}
 		return .Ok("")
 	}
 	if depth >= MAX_EXPAND_DEPTH {
@@ -344,32 +380,51 @@ fun LookupAndResolve(varName: String, entries: Map[String, RawEntry], resolved: 
 }
 
 fun TryAppend(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, text: String) -> I64 {
-	if budget.exceeded { return -1 }
+	if budget.exceeded {
+		return -1
+	}
 	let extra = text.Len()
 	if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra {
 		budget.MarkExceeded()
 		return -1
 	}
-	if !budget.Charge(extra) { return -1 }
+	if !budget.Charge(extra) {
+		return -1
+	}
 	sb.Append(text)
 	valueBytes + extra
 }
 
 fun TryAppendByte(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, b: U8) -> I64 {
-	if budget.exceeded { return -1 }
+	if budget.exceeded {
+		return -1
+	}
 	if valueBytes >= MAX_EXPANDED_VALUE_BYTES {
 		budget.MarkExceeded()
 		return -1
 	}
-	if !budget.Charge(1) { return -1 }
+	if !budget.Charge(1) {
+		return -1
+	}
 	sb.AppendByte(b)
 	valueBytes + 1
 }
 
-fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool, budget: ^ExpansionBudget) -> String ! String {
+fun ExpandValue(
+	raw: String,
+	unescapeDouble: Bool,
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	visiting: Set[String],
+	depth: I64,
+	strict: Bool,
+	budget: ^ExpansionBudget,
+) -> String ! String {
 	let sb = StringBuilder.New()
 	if budget.exceeded {
-		if strict { return .Err("dotenv: expanded value exceeds size limit") }
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
 		return .Ok("")
 	}
 	let n = raw.Len()
@@ -383,7 +438,9 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 			if i > chunkStart {
 				let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
 				if added < 0 {
-					if strict { return .Err("dotenv: expanded value exceeds size limit") }
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
 					return .Ok(sb.Build())
 				}
 				valueBytes = added
@@ -405,14 +462,18 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 				}
 				let added = TryAppendByte(sb, budget, valueBytes, outByte)
 				if added < 0 {
-					if strict { return .Err("dotenv: expanded value exceeds size limit") }
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
 					return .Ok(sb.Build())
 				}
 				valueBytes = added
 			} else {
 				let added = TryAppend(sb, budget, valueBytes, raw.Slice(i, i + 2))
 				if added < 0 {
-					if strict { return .Err("dotenv: expanded value exceeds size limit") }
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
 					return .Ok(sb.Build())
 				}
 				valueBytes = added
@@ -430,15 +491,25 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 					if i > chunkStart {
 						let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
 						if added < 0 {
-							if strict { return .Err("dotenv: expanded value exceeds size limit") }
+							if strict {
+								return .Err("dotenv: expanded value exceeds size limit")
+							}
 							return .Ok(sb.Build())
 						}
 						valueBytes = added
 					}
 					let inner = raw.Slice(i + 2, closeIdx)
 					let sepIdx = FindDefaultSep(inner, unescapeDouble)
-					let varName = if sepIdx >= 0 { inner.Slice(0, sepIdx) } else { inner }
-					let defaultVal = if sepIdx >= 0 { inner.Slice(sepIdx + 2, inner.Len()) } else { "" }
+					let varName = if sepIdx >= 0 {
+						inner.Slice(0, sepIdx)
+					} else {
+						inner
+					}
+					let defaultVal = if sepIdx >= 0 {
+						inner.Slice(sepIdx + 2, inner.Len())
+					} else {
+						""
+					}
 					if strict && !IsValidVarName(varName) {
 						return .Err("dotenv: invalid variable name: " + varName)
 					}
@@ -453,15 +524,28 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 							}
 							// Non-strict: keep the literal default instead of silently dropping it.
 							let added = TryAppend(sb, budget, valueBytes, defaultVal)
-							if added < 0 { return .Ok(sb.Build()) }
+							if added < 0 {
+								return .Ok(sb.Build())
+							}
 							valueBytes = added
 						} else {
-							let defaultRes = ExpandValue(defaultVal, unescapeDouble, entries, resolved, visiting, depth + 1, strict, budget)
+							let defaultRes = ExpandValue(
+								defaultVal,
+								unescapeDouble,
+								entries,
+								resolved,
+								visiting,
+								depth + 1,
+								strict,
+								budget,
+							)
 							match defaultRes {
 								.Ok(v) => {
 									let added = TryAppend(sb, budget, valueBytes, v)
 									if added < 0 {
-										if strict { return .Err("dotenv: expanded value exceeds size limit") }
+										if strict {
+											return .Err("dotenv: expanded value exceeds size limit")
+										}
 										return .Ok(sb.Build())
 									}
 									valueBytes = added
@@ -472,7 +556,9 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 					} else {
 						let added = TryAppend(sb, budget, valueBytes, expanded)
 						if added < 0 {
-							if strict { return .Err("dotenv: expanded value exceeds size limit") }
+							if strict {
+								return .Err("dotenv: expanded value exceeds size limit")
+							}
 							return .Ok(sb.Build())
 						}
 						valueBytes = added
@@ -485,7 +571,9 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 				if i > chunkStart {
 					let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
 					if added < 0 {
-						if strict { return .Err("dotenv: expanded value exceeds size limit") }
+						if strict {
+							return .Err("dotenv: expanded value exceeds size limit")
+						}
 						return .Ok(sb.Build())
 					}
 					valueBytes = added
@@ -501,7 +589,9 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 				}
 				let added = TryAppend(sb, budget, valueBytes, expanded)
 				if added < 0 {
-					if strict { return .Err("dotenv: expanded value exceeds size limit") }
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
 					return .Ok(sb.Build())
 				}
 				valueBytes = added
@@ -517,7 +607,9 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 	if chunkStart < n {
 		let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, n))
 		if added < 0 {
-			if strict { return .Err("dotenv: expanded value exceeds size limit") }
+			if strict {
+				return .Err("dotenv: expanded value exceeds size limit")
+			}
 			return .Ok(sb.Build())
 		}
 	}
@@ -526,22 +618,36 @@ fun ExpandValue(raw: String, unescapeDouble: Bool, entries: Map[String, RawEntry
 
 fun ResolveSingleQuoted(raw: String, budget: ^ExpansionBudget, strict: Bool) -> String ! String {
 	if budget.exceeded {
-		if strict { return .Err("dotenv: expanded value exceeds size limit") }
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
 		return .Ok("")
 	}
 	if raw.Len() > MAX_EXPANDED_VALUE_BYTES {
 		budget.MarkExceeded()
-		if strict { return .Err("dotenv: expanded value exceeds size limit") }
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
 		return .Ok(raw.Slice(0, MAX_EXPANDED_VALUE_BYTES))
 	}
 	if !budget.Charge(raw.Len()) {
-		if strict { return .Err("dotenv: expanded value exceeds size limit") }
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
 		return .Ok("")
 	}
 	.Ok(raw)
 }
 
-fun ResolveEntry(entry: RawEntry, entries: Map[String, RawEntry], resolved: Map[String, String], visiting: Set[String], depth: I64, strict: Bool, budget: ^ExpansionBudget) -> String ! String {
+fun ResolveEntry(
+	entry: RawEntry,
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	visiting: Set[String],
+	depth: I64,
+	strict: Bool,
+	budget: ^ExpansionBudget,
+) -> String ! String {
 	match entry.kind {
 		.SingleQuoted => ResolveSingleQuoted(entry.raw, budget, strict)
 		.DoubleQuoted => ExpandValue(entry.raw, true, entries, resolved, visiting, depth, strict, budget)
@@ -600,7 +706,9 @@ pub fun Parse(src: String) -> Map[String, String] {
 /// Returns `.Err` when the file is missing or unreadable, or when `ParseStrict` reports
 /// a circular variable reference or expansion depth overflow.
 pub fun LoadFile(path: String) -> Map[String, String] ! String {
-	if !fs.Exists(path) { return .Err("dotenv: file not found: " + path) }
+	if !fs.Exists(path) {
+		return .Err("dotenv: file not found: " + path)
+	}
 	let content = match fs.ReadText(path) {
 		.Ok(s) => s
 		.Err(e) => return .Err("dotenv: " + e.ToString())
@@ -610,8 +718,12 @@ pub fun LoadFile(path: String) -> Map[String, String] ! String {
 
 /// Looks up `key` in the parsed `.env` map first, then process environment, then `fallback`.
 pub fun GetOr(env: Map[String, String], key: String, fallback: String) -> String {
-	if env.Has(key) { return env.GetOr(key, fallback) }
+	if env.Has(key) {
+		return env.GetOr(key, fallback)
+	}
 	let sys = os.Env(key)
-	if sys != "" { return sys }
+	if sys != "" {
+		return sys
+	}
 	fallback
 }
