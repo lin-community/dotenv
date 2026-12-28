@@ -119,10 +119,12 @@ fun SkipToEndOfLine(src: String, startPos: I64) -> I64 {
 
 fun HasExportPrefix(src: String, pos: I64) -> Bool {
 	let n = src.Len()
-	if pos + 7 > n {
+	if pos < 0 || pos > n || n - pos < 7 {
 		return false
 	}
-	if src.Slice(pos, pos + 6) != "export" {
+	if src.ByteAt(pos) != b'e' || src.ByteAt(pos + 1) != b'x' || src.ByteAt(pos + 2) != b'p' ||
+			src.ByteAt(pos + 3) != b'o' || src.ByteAt(pos + 4) != b'r' ||
+			src.ByteAt(pos + 5) != b't' {
 		return false
 	}
 	let next = src.ByteAt(pos + 6)
@@ -143,9 +145,10 @@ fun StripInlineComment(raw: String) -> String {
 
 // Single-pass scanner supporting `export ` prefix, multi-line single/double quotes, and inline comments.
 fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
-	let assignments: List[RawEntry] = []
-	let entries: Map[String, RawEntry] = [:]
 	let n = src.Len()
+	let estEntries = if n / 32 > 4 { n / 32 } else { 4 }
+	let assignments = List[RawEntry].WithCapacity(estEntries)
+	let entries: Map[String, RawEntry] = [:]
 	var pos = 0
 
 	// Skip UTF-8 BOM if present.
