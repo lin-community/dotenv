@@ -16,8 +16,10 @@ enum ValueQuoteKind {
 
 struct RawEntry {
 	key: String
-	raw: String
+	rawStart: I64
+	rawEnd: I64
 	kind: ValueQuoteKind
+	hasSpecial: Bool
 }
 
 struct ScanResult {
@@ -25,17 +27,28 @@ struct ScanResult {
 	entries: Map[String, RawEntry]
 }
 
-struct ExpansionBudget {
+struct ExpandCtx {
 	totalBytes: I64
 	exceeded: Bool
+	visitCount: I64
+	visiting: Array[String, 20]
+	topSb: StringBuilder
 }
 
-def ExpansionBudget {
-	fun Charge(var self, n: I64) -> Bool {
-		if self.exceeded {
-			return false
+def ExpandCtx {
+	fun New() -> ExpandCtx {
+		ExpandCtx{
+			totalBytes: 0
+			exceeded: false
+			visitCount: 0
+			visiting: ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+			topSb: StringBuilder.WithCapacity(128)
 		}
-		if n < 0 {
+	}
+
+	@Inline
+	fun Charge(var self, n: I64) -> Bool {
+		if self.exceeded || n < 0 {
 			return false
 		}
 		if self.totalBytes > MAX_TOTAL_EXPANDED_BYTES - n {
@@ -46,34 +59,69 @@ def ExpansionBudget {
 		true
 	}
 
+	@Inline
 	fun MarkExceeded(var self) {
 		self.exceeded = true
 	}
+
+	@Inline
+	fun IsVisiting(self, name: String) -> Bool {
+		var i: I64 = 0
+		for i < self.visitCount {
+			if self.visiting[i] == name {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	@Inline
+	fun PushVisit(var self, name: String) {
+		if self.visitCount < 20 {
+			self.visiting[self.visitCount] = name
+			self.visitCount += 1
+		}
+	}
+
+	@Inline
+	fun PopVisit(var self) {
+		if self.visitCount > 0 {
+			self.visitCount -= 1
+		}
+	}
 }
 
+@Inline
+@NoGC
 fun IsSpaceByte(b: U8) -> Bool {
 	b == b' ' || b == b'\t' || b == BYTE_CR
 }
 
+@Inline
+@NoGC
 fun IsVarStartByte(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
 }
 
+@Inline
+@NoGC
 fun IsVarContByte(b: U8) -> Bool {
 	IsVarStartByte(b) || (b >= b'0' && b <= b'9')
 }
 
-fun IsValidVarName(name: String) -> Bool {
-	let n = name.Len()
-	if n == 0 {
+@Inline
+@NoGC
+fun IsValidVarNameBytes(bytes: Slice[U8], start: I64, end: I64) -> Bool {
+	if start >= end {
 		return false
 	}
-	if !IsVarStartByte(name.ByteAt(0)) {
+	if !IsVarStartByte(bytes[start]) {
 		return false
 	}
-	var i = 1
-	for i < n {
-		if !IsVarContByte(name.ByteAt(i)) {
+	var i = start + 1
+	for i < end {
+		if !IsVarContByte(bytes[i]) {
 			return false
 		}
 		i += 1
@@ -81,240 +129,73 @@ fun IsValidVarName(name: String) -> Bool {
 	true
 }
 
-fun TrimWs(s: String) -> String {
-	var start = 0
-	var end = s.Len()
-	for start < end && IsSpaceByte(s.ByteAt(start)) {
-		start += 1
-	}
-	for end > start && IsSpaceByte(s.ByteAt(end - 1)) {
-		end -= 1
-	}
-	s.Slice(start, end)
-}
-
-fun SkipHorizontalWs(src: String, startPos: I64) -> I64 {
+@Inline
+@NoGC
+fun SkipHorizontalWs(bytes: Slice[U8], startPos: I64, n: I64) -> I64 {
 	var p = startPos
-	let n = src.Len()
-	for p < n && IsSpaceByte(src.ByteAt(p)) {
+	for p < n && IsSpaceByte(bytes[p]) {
 		p += 1
 	}
 	p
 }
 
-fun SkipToEndOfLine(src: String, startPos: I64) -> I64 {
+@Inline
+@NoGC
+fun SkipToEndOfLine(bytes: Slice[U8], startPos: I64, n: I64) -> I64 {
 	var p = startPos
-	let n = src.Len()
-	for p < n && src.ByteAt(p) != BYTE_LF {
+	for p < n && bytes[p] != BYTE_LF {
 		p += 1
 	}
-	if p < n && src.ByteAt(p) == BYTE_LF {
+	if p < n && bytes[p] == BYTE_LF {
 		p += 1
 	}
 	p
 }
 
-fun HasExportPrefix(src: String, pos: I64) -> Bool {
-	let n = src.Len()
+@Inline
+@NoGC
+fun HasExportPrefix(bytes: Slice[U8], pos: I64, n: I64) -> Bool {
 	if pos < 0 || pos > n || n - pos < 7 {
 		return false
 	}
-	if src.ByteAt(pos) != b'e' || src.ByteAt(pos + 1) != b'x' || src.ByteAt(pos + 2) != b'p' ||
-			src.ByteAt(pos + 3) != b'o' || src.ByteAt(pos + 4) != b'r' ||
-			src.ByteAt(pos + 5) != b't' {
+	if bytes[pos] != b'e' || bytes[pos + 1] != b'x' || bytes[pos + 2] != b'p' ||
+			bytes[pos + 3] != b'o' || bytes[pos + 4] != b'r' || bytes[pos + 5] != b't' {
 		return false
 	}
-	let next = src.ByteAt(pos + 6)
+	let next = bytes[pos + 6]
 	next == b' ' || next == b'\t'
 }
 
-fun StripInlineComment(raw: String) -> String {
-	var i = 0
-	let n = raw.Len()
-	for i < n {
-		if raw.ByteAt(i) == b'#' && i > 0 && IsSpaceByte(raw.ByteAt(i - 1)) {
-			return TrimWs(raw.Slice(0, i))
-		}
-		i += 1
-	}
-	TrimWs(raw)
-}
-
-fun CheckTrailingAfterQuote(src: String, startPos: I64, key: String, strict: Bool) -> I64 ! String {
-	let n = src.Len()
-	let p = SkipHorizontalWs(src, startPos)
+fun CheckTrailingAfterQuote(bytes: Slice[U8], startPos: I64, n: I64, key: String, strict: Bool) -> I64 ! String {
+	let p = SkipHorizontalWs(bytes, startPos, n)
 	if p >= n {
 		return .Ok(n)
 	}
-	let ch = src.ByteAt(p)
+	let ch = bytes[p]
 	if ch == BYTE_LF {
 		return .Ok(p + 1)
 	}
 	if ch == b'#' {
-		return .Ok(SkipToEndOfLine(src, p))
+		return .Ok(SkipToEndOfLine(bytes, p, n))
 	}
 	if strict {
 		return .Err("dotenv: unexpected trailing characters after quoted value for key " + key)
 	}
-	.Ok(SkipToEndOfLine(src, p))
-}
-
-// Single-pass scanner supporting `export ` prefix, multi-line single/double quotes, and inline comments.
-fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
-	let n = src.Len()
-	let estEntries = if n / 32 > 4 { n / 32 } else { 4 }
-	let assignments = List[RawEntry].WithCapacity(estEntries)
-	let entries: Map[String, RawEntry] = [:]
-	var pos = 0
-
-	// Skip UTF-8 BOM if present.
-	if n >= 3 && src.ByteAt(0) == 0xEF as U8 && src.ByteAt(1) == 0xBB as U8 && src.ByteAt(2) == 0xBF as U8 {
-		pos = 3
-	}
-
-	for pos < n {
-		pos = SkipHorizontalWs(src, pos)
-		if pos >= n {
-			break
-		}
-		let ch = src.ByteAt(pos)
-		if ch == BYTE_LF {
-			pos += 1
-			continue
-		}
-		if ch == b'#' {
-			pos = SkipToEndOfLine(src, pos)
-			continue
-		}
-
-		if HasExportPrefix(src, pos) {
-			pos = SkipHorizontalWs(src, pos + 7)
-		}
-
-		let keyStart = pos
-		var eqPos = -1
-		for pos < n {
-			let b = src.ByteAt(pos)
-			if b == b'=' {
-				eqPos = pos
-				break
-			}
-			if b == BYTE_LF {
-				break
-			}
-			pos += 1
-		}
-		if eqPos < 0 {
-			if strict {
-				return .Err("dotenv: invalid line: missing '='")
-			}
-			pos = SkipToEndOfLine(src, pos)
-			continue
-		}
-		let key = TrimWs(src.Slice(keyStart, eqPos))
-		if key.Len() == 0 {
-			if strict {
-				return .Err("dotenv: invalid variable name: empty key")
-			}
-			pos = SkipToEndOfLine(src, eqPos + 1)
-			continue
-		}
-		if strict && !IsValidVarName(key) {
-			return .Err("dotenv: invalid variable name: " + key)
-		}
-
-		pos = SkipHorizontalWs(src, eqPos + 1)
-		if pos >= n || src.ByteAt(pos) == BYTE_LF {
-			let entry = RawEntry{ key: key; raw: ""; kind: .Unquoted }
-			assignments.Push(entry)
-			entries.Set(key, entry)
-			if pos < n {
-				pos += 1
-			}
-			continue
-		}
-
-		let first = src.ByteAt(pos)
-		if first == b'"' {
-			let valStart = pos + 1
-			var i = valStart
-			var closed = false
-			for i < n {
-				let b = src.ByteAt(i)
-				if b == b'\\' && i + 1 < n {
-					i += 2
-					continue
-				}
-				if b == b'"' {
-					closed = true
-					break
-				}
-				i += 1
-			}
-			if !closed && strict {
-				return .Err("dotenv: unterminated double-quoted value for key " + key)
-			}
-			let rawVal = src.Slice(valStart, i)
-			if closed {
-				pos = try CheckTrailingAfterQuote(src, i + 1, key, strict)
-			} else {
-				pos = n
-			}
-			let entry = RawEntry{ key: key; raw: rawVal; kind: .DoubleQuoted }
-			assignments.Push(entry)
-			entries.Set(key, entry)
-		} else if first == b'\'' {
-			let valStart = pos + 1
-			var i = valStart
-			var closed = false
-			for i < n {
-				if src.ByteAt(i) == b'\'' {
-					closed = true
-					break
-				}
-				i += 1
-			}
-			if !closed && strict {
-				return .Err("dotenv: unterminated single-quoted value for key " + key)
-			}
-			let rawVal = src.Slice(valStart, i)
-			if closed {
-				pos = try CheckTrailingAfterQuote(src, i + 1, key, strict)
-			} else {
-				pos = n
-			}
-			let entry = RawEntry{ key: key; raw: rawVal; kind: .SingleQuoted }
-			assignments.Push(entry)
-			entries.Set(key, entry)
-		} else {
-			var i = pos
-			for i < n && src.ByteAt(i) != BYTE_LF {
-				i += 1
-			}
-			// Pass slice starting right after '=' so `KEY= # comment` has leading space before '#'.
-			let rawVal = StripInlineComment(src.Slice(eqPos + 1, i))
-			pos = if i < n { i + 1 } else { n }
-			let entry = RawEntry{ key: key; raw: rawVal; kind: .Unquoted }
-			assignments.Push(entry)
-			entries.Set(key, entry)
-		}
-	}
-
-	.Ok(ScanResult{ assignments: assignments; entries: entries })
+	.Ok(SkipToEndOfLine(bytes, p, n))
 }
 
 // Finds the `}` matching a `${` whose body starts at `startIdx`, accounting for nested `${...}`.
-fun FindClosingBrace(s: String, startIdx: I64, unescapeDouble: Bool) -> I64 {
+@NoGC
+fun FindClosingBraceBytes(bytes: Slice[U8], startIdx: I64, endIdx: I64, unescapeDouble: Bool) -> I64 {
 	var i = startIdx
-	let n = s.Len()
-	var nest = 0
-	for i < n {
-		let b = s.ByteAt(i)
-		if unescapeDouble && b == b'\\' && i + 1 < n {
+	var nest: I64 = 0
+	for i < endIdx {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < endIdx {
 			i += 2
 			continue
 		}
-		if b == b'$' && i + 1 < n && s.ByteAt(i + 1) == b'{' {
+		if b == b'$' && i + 1 < endIdx && bytes[i + 1] == b'{' {
 			nest += 1
 			i += 2
 			continue
@@ -330,18 +211,18 @@ fun FindClosingBrace(s: String, startIdx: I64, unescapeDouble: Bool) -> I64 {
 	-1
 }
 
-// Finds the first top-level `:-` separator, skipping any nested `${...}` default expressions.
-fun FindDefaultSep(inner: String, unescapeDouble: Bool) -> I64 {
-	var i = 0
-	let n = inner.Len()
-	var nest = 0
-	for i < n {
-		let b = inner.ByteAt(i)
-		if unescapeDouble && b == b'\\' && i + 1 < n {
+// Finds the first top-level `:-` separator in `bytes[startIdx..endIdx]`, skipping nested `${...}`.
+@NoGC
+fun FindDefaultSepBytes(bytes: Slice[U8], startIdx: I64, endIdx: I64, unescapeDouble: Bool) -> I64 {
+	var i = startIdx
+	var nest: I64 = 0
+	for i < endIdx {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < endIdx {
 			i += 2
 			continue
 		}
-		if b == b'$' && i + 1 < n && inner.ByteAt(i + 1) == b'{' {
+		if b == b'$' && i + 1 < endIdx && bytes[i + 1] == b'{' {
 			nest += 1
 			i += 2
 			continue
@@ -351,7 +232,7 @@ fun FindDefaultSep(inner: String, unescapeDouble: Bool) -> I64 {
 			i += 1
 			continue
 		}
-		if nest == 0 && b == b':' && i + 1 < n && inner.ByteAt(i + 1) == b'-' {
+		if nest == 0 && b == b':' && i + 1 < endIdx && bytes[i + 1] == b'-' {
 			return i
 		}
 		i += 1
@@ -359,19 +240,219 @@ fun FindDefaultSep(inner: String, unescapeDouble: Bool) -> I64 {
 	-1
 }
 
+// Single-pass byte-span scanner for the full 2-pass resolver (zero-copy `src.Slice` keys).
+fun ScanEntries(src: String, bytes: Slice[U8], strict: Bool) -> ScanResult ! String {
+	let n = bytes.Len()
+	let estEntries = if n / 32 > 8 { n / 32 } else { 8 }
+	let assignments = List[RawEntry].WithCapacity(estEntries)
+	let entries = Map[String, RawEntry].WithCapacity(estEntries)
+	var pos: I64 = 0
+
+	// Skip UTF-8 BOM if present.
+	if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+		pos = 3
+	}
+
+	for pos < n {
+		pos = SkipHorizontalWs(bytes, pos, n)
+		if pos >= n {
+			break
+		}
+		let ch = bytes[pos]
+		if ch == BYTE_LF {
+			pos += 1
+			continue
+		}
+		if ch == b'#' {
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+
+		if HasExportPrefix(bytes, pos, n) {
+			pos = SkipHorizontalWs(bytes, pos + 7, n)
+		}
+
+		let keyStart = pos
+		var eqPos: I64 = -1
+		for pos < n {
+			let b = bytes[pos]
+			if b == b'=' {
+				eqPos = pos
+				break
+			}
+			if b == BYTE_LF {
+				break
+			}
+			pos += 1
+		}
+		if eqPos < 0 {
+			if strict {
+				return .Err("dotenv: invalid line: missing '='")
+			}
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		var kStart = keyStart
+		var kEnd = eqPos
+		for kStart < kEnd && IsSpaceByte(bytes[kStart]) {
+			kStart += 1
+		}
+		for kEnd > kStart && IsSpaceByte(bytes[kEnd - 1]) {
+			kEnd -= 1
+		}
+		if kStart >= kEnd {
+			if strict {
+				return .Err("dotenv: invalid variable name: empty key")
+			}
+			pos = SkipToEndOfLine(bytes, eqPos + 1, n)
+			continue
+		}
+		let key = src.Slice(kStart, kEnd)
+		if strict && !IsValidVarNameBytes(bytes, kStart, kEnd) {
+			return .Err("dotenv: invalid variable name: " + key)
+		}
+
+		pos = SkipHorizontalWs(bytes, eqPos + 1, n)
+		if pos >= n || bytes[pos] == BYTE_LF {
+			let entry = RawEntry{
+				key: key
+				rawStart: 0
+				rawEnd: 0
+				kind: .Unquoted
+				hasSpecial: false
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+			if pos < n {
+				pos += 1
+			}
+			continue
+		}
+
+		let first = bytes[pos]
+		if first == b'"' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			var hasSpecial = false
+			for i < n {
+				let b = bytes[i]
+				if b == b'\\' && i + 1 < n {
+					hasSpecial = true
+					i += 2
+					continue
+				}
+				if b == b'"' {
+					closed = true
+					break
+				}
+				if b == b'$' {
+					hasSpecial = true
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated double-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let entry = RawEntry{
+				key: key
+				rawStart: valStart
+				rawEnd: valEnd
+				kind: .DoubleQuoted
+				hasSpecial: hasSpecial
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		} else if first == b'\'' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				if bytes[i] == b'\'' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated single-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let entry = RawEntry{
+				key: key
+				rawStart: valStart
+				rawEnd: valEnd
+				kind: .SingleQuoted
+				hasSpecial: false
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		} else {
+			let afterEq = eqPos + 1
+			var i = afterEq
+			var valEnd: I64 = -1
+			var hasSpecial = false
+			for i < n && bytes[i] != BYTE_LF {
+				let b = bytes[i]
+				if valEnd < 0 {
+					if b == b'#' && i > afterEq && IsSpaceByte(bytes[i - 1]) {
+						valEnd = i
+					} else if b == b'$' {
+						hasSpecial = true
+					}
+				}
+				i += 1
+			}
+			let rawLimit = if valEnd >= 0 { valEnd } else { i }
+			var vStart = afterEq
+			var vEnd = rawLimit
+			for vStart < vEnd && IsSpaceByte(bytes[vStart]) {
+				vStart += 1
+			}
+			for vEnd > vStart && IsSpaceByte(bytes[vEnd - 1]) {
+				vEnd -= 1
+			}
+			pos = if i < n { i + 1 } else { n }
+			let entry = RawEntry{
+				key: key
+				rawStart: vStart
+				rawEnd: vEnd
+				kind: .Unquoted
+				hasSpecial: hasSpecial
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		}
+	}
+
+	.Ok(ScanResult{ assignments: assignments; entries: entries })
+}
+
 fun LookupAndResolve(
 	varName: String,
+	src: String,
+	srcBytes: Slice[U8],
 	entries: Map[String, RawEntry],
 	resolved: Map[String, String],
-	visiting: Set[String],
 	depth: I64,
 	strict: Bool,
-	budget: ^ExpansionBudget,
+	ctx: ^ExpandCtx,
 ) -> String ! String {
-	if resolved.Has(varName) {
-		return .Ok(resolved.GetOr(varName, ""))
+	if let .Some(v) = resolved.Get(varName) {
+		return .Ok(v)
 	}
-	if visiting.Has(varName) {
+	if ctx.IsVisiting(varName) {
 		if strict {
 			return .Err("dotenv: circular variable reference: " + varName)
 		}
@@ -384,9 +465,9 @@ fun LookupAndResolve(
 		return .Ok("")
 	}
 	if let .Some(entry) = entries.Get(varName) {
-		visiting.Add(varName)
-		let valRes = ResolveEntry(entry, entries, resolved, visiting, depth + 1, strict, budget)
-		_ = visiting.Delete(varName)
+		ctx.PushVisit(varName)
+		let valRes = ResolveEntry(entry, src, srcBytes, entries, resolved, depth + 1, strict, ctx)
+		ctx.PopVisit()
 		match valRes {
 			.Ok(v) => {
 				resolved.Set(varName, v)
@@ -398,31 +479,50 @@ fun LookupAndResolve(
 	.Ok(ReadProcessEnv(varName))
 }
 
-fun TryAppend(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, text: String) -> I64 {
-	if budget.exceeded {
+@Inline
+fun TryAppendSlice(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, chunk: Slice[U8]) -> I64 {
+	if ctx.exceeded {
+		return -1
+	}
+	let extra = chunk.Len()
+	if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra {
+		ctx.MarkExceeded()
+		return -1
+	}
+	if !ctx.Charge(extra) {
+		return -1
+	}
+	sb.AppendSlice(chunk)
+	valueBytes + extra
+}
+
+@Inline
+fun TryAppendStr(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, text: String) -> I64 {
+	if ctx.exceeded {
 		return -1
 	}
 	let extra = text.Len()
 	if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra {
-		budget.MarkExceeded()
+		ctx.MarkExceeded()
 		return -1
 	}
-	if !budget.Charge(extra) {
+	if !ctx.Charge(extra) {
 		return -1
 	}
 	sb.Append(text)
 	valueBytes + extra
 }
 
-fun TryAppendByte(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, b: U8) -> I64 {
-	if budget.exceeded {
+@Inline
+fun TryAppendByte(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, b: U8) -> I64 {
+	if ctx.exceeded {
 		return -1
 	}
 	if valueBytes >= MAX_EXPANDED_VALUE_BYTES {
-		budget.MarkExceeded()
+		ctx.MarkExceeded()
 		return -1
 	}
-	if !budget.Charge(1) {
+	if !ctx.Charge(1) {
 		return -1
 	}
 	sb.AppendByte(b)
@@ -430,32 +530,38 @@ fun TryAppendByte(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, 
 }
 
 fun ExpandValue(
-	raw: String,
+	src: String,
+	srcBytes: Slice[U8],
+	rawStart: I64,
+	rawEnd: I64,
 	unescapeDouble: Bool,
 	entries: Map[String, RawEntry],
 	resolved: Map[String, String],
-	visiting: Set[String],
 	depth: I64,
 	strict: Bool,
-	budget: ^ExpansionBudget,
+	ctx: ^ExpandCtx,
 ) -> String ! String {
-	let sb = StringBuilder.New()
-	if budget.exceeded {
+	if ctx.exceeded {
 		if strict {
 			return .Err("dotenv: expanded value exceeds size limit")
 		}
 		return .Ok("")
 	}
-	let n = raw.Len()
-	var chunkStart = 0
+	let sb = if depth == 0 {
+		ctx.topSb.Clear()
+		ctx.topSb
+	} else {
+		StringBuilder.WithCapacity(rawEnd - rawStart)
+	}
+	var chunkStart = rawStart
 	var valueBytes: I64 = 0
-	var i = 0
+	var i = rawStart
 
-	for i < n {
-		let b = raw.ByteAt(i)
-		if unescapeDouble && b == b'\\' && i + 1 < n {
+	for i < rawEnd {
+		let b = srcBytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < rawEnd {
 			if i > chunkStart {
-				let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
+				let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
 				if added < 0 {
 					if strict {
 						return .Err("dotenv: expanded value exceeds size limit")
@@ -464,7 +570,7 @@ fun ExpandValue(
 				}
 				valueBytes = added
 			}
-			let nxt = raw.ByteAt(i + 1)
+			let nxt = srcBytes[i + 1]
 			if nxt == b'n' || nxt == b'r' || nxt == b't' || nxt == b'"' || nxt == b'\\' || nxt == b'$' {
 				let outByte: U8 = if nxt == b'n' {
 					BYTE_LF
@@ -479,7 +585,7 @@ fun ExpandValue(
 				} else {
 					b'$'
 				}
-				let added = TryAppendByte(sb, budget, valueBytes, outByte)
+				let added = TryAppendByte(sb, ctx, valueBytes, outByte)
 				if added < 0 {
 					if strict {
 						return .Err("dotenv: expanded value exceeds size limit")
@@ -488,7 +594,7 @@ fun ExpandValue(
 				}
 				valueBytes = added
 			} else {
-				let added = TryAppend(sb, budget, valueBytes, raw.Slice(i, i + 2))
+				let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[i..i + 2])
 				if added < 0 {
 					if strict {
 						return .Err("dotenv: expanded value exceeds size limit")
@@ -502,19 +608,20 @@ fun ExpandValue(
 			continue
 		}
 
-		if b == b'$' && i + 1 < n {
-			let nxt = raw.ByteAt(i + 1)
+		if b == b'$' && i + 1 < rawEnd {
+			let nxt = srcBytes[i + 1]
 			if nxt == b'{' {
-				let closeIdx = FindClosingBrace(raw, i + 2, unescapeDouble)
+				let innerStart = i + 2
+				let closeIdx = FindClosingBraceBytes(srcBytes, innerStart, rawEnd, unescapeDouble)
 				if closeIdx < 0 && strict {
 					return .Err(#"dotenv: unterminated variable expansion '${...'"#)
 				}
-				if closeIdx == i + 2 && strict {
+				if closeIdx == innerStart && strict {
 					return .Err("dotenv: invalid variable name: empty expansion")
 				}
-				if closeIdx > i + 2 {
+				if closeIdx > innerStart {
 					if i > chunkStart {
-						let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
+						let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
 						if added < 0 {
 							if strict {
 								return .Err("dotenv: expanded value exceeds size limit")
@@ -523,50 +630,43 @@ fun ExpandValue(
 						}
 						valueBytes = added
 					}
-					let inner = raw.Slice(i + 2, closeIdx)
-					let sepIdx = FindDefaultSep(inner, unescapeDouble)
-					let varName = if sepIdx >= 0 {
-						inner.Slice(0, sepIdx)
-					} else {
-						inner
-					}
-					let defaultVal = if sepIdx >= 0 {
-						inner.Slice(sepIdx + 2, inner.Len())
-					} else {
-						""
-					}
-					if strict && !IsValidVarName(varName) {
+					let sepIdx = FindDefaultSepBytes(srcBytes, innerStart, closeIdx, unescapeDouble)
+					let varEnd = if sepIdx >= 0 { sepIdx } else { closeIdx }
+					let varName = src.Slice(innerStart, varEnd)
+					if strict && !IsValidVarNameBytes(srcBytes, innerStart, varEnd) {
 						return .Err("dotenv: invalid variable name: " + varName)
 					}
-					let expanded = match LookupAndResolve(varName, entries, resolved, visiting, depth, strict, budget) {
+					let expanded = match LookupAndResolve(varName, src, srcBytes, entries, resolved, depth, strict, ctx) {
 						.Ok(v) => v
 						.Err(e) => return .Err(e)
 					}
 					if sepIdx >= 0 && expanded.Len() == 0 {
+						let defStart = sepIdx + 2
 						if depth + 1 >= MAX_EXPAND_DEPTH {
 							if strict {
 								return .Err("dotenv: variable expansion depth limit exceeded in default value of " + varName)
 							}
-							// Non-strict: keep the literal default instead of silently dropping it.
-							let added = TryAppend(sb, budget, valueBytes, defaultVal)
+							let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[defStart..closeIdx])
 							if added < 0 {
 								return .Ok(sb.Build())
 							}
 							valueBytes = added
 						} else {
 							let defaultRes = ExpandValue(
-								defaultVal,
+								src,
+								srcBytes,
+								defStart,
+								closeIdx,
 								unescapeDouble,
 								entries,
 								resolved,
-								visiting,
 								depth + 1,
 								strict,
-								budget,
+								ctx,
 							)
 							match defaultRes {
 								.Ok(v) => {
-									let added = TryAppend(sb, budget, valueBytes, v)
+									let added = TryAppendStr(sb, ctx, valueBytes, v)
 									if added < 0 {
 										if strict {
 											return .Err("dotenv: expanded value exceeds size limit")
@@ -579,7 +679,7 @@ fun ExpandValue(
 							}
 						}
 					} else {
-						let added = TryAppend(sb, budget, valueBytes, expanded)
+						let added = TryAppendStr(sb, ctx, valueBytes, expanded)
 						if added < 0 {
 							if strict {
 								return .Err("dotenv: expanded value exceeds size limit")
@@ -594,7 +694,7 @@ fun ExpandValue(
 				}
 			} else if IsVarStartByte(nxt) {
 				if i > chunkStart {
-					let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
+					let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
 					if added < 0 {
 						if strict {
 							return .Err("dotenv: expanded value exceeds size limit")
@@ -604,15 +704,15 @@ fun ExpandValue(
 					valueBytes = added
 				}
 				var end = i + 2
-				for end < n && IsVarContByte(raw.ByteAt(end)) {
+				for end < rawEnd && IsVarContByte(srcBytes[end]) {
 					end += 1
 				}
-				let varName = raw.Slice(i + 1, end)
-				let expanded = match LookupAndResolve(varName, entries, resolved, visiting, depth, strict, budget) {
+				let varName = src.Slice(i + 1, end)
+				let expanded = match LookupAndResolve(varName, src, srcBytes, entries, resolved, depth, strict, ctx) {
 					.Ok(v) => v
 					.Err(e) => return .Err(e)
 				}
-				let added = TryAppend(sb, budget, valueBytes, expanded)
+				let added = TryAppendStr(sb, ctx, valueBytes, expanded)
 				if added < 0 {
 					if strict {
 						return .Err("dotenv: expanded value exceeds size limit")
@@ -629,8 +729,8 @@ fun ExpandValue(
 		i += 1
 	}
 
-	if chunkStart < n {
-		let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, n))
+	if chunkStart < rawEnd {
+		let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..rawEnd])
 		if added < 0 {
 			if strict {
 				return .Err("dotenv: expanded value exceeds size limit")
@@ -641,74 +741,529 @@ fun ExpandValue(
 	.Ok(sb.Build())
 }
 
-fun ResolveSingleQuoted(raw: String, budget: ^ExpansionBudget, strict: Bool) -> String ! String {
-	if budget.exceeded {
+fun ResolveLiteralSpan(src: String, rawStart: I64, rawEnd: I64, ctx: ^ExpandCtx, strict: Bool) -> String ! String {
+	if ctx.exceeded {
 		if strict {
 			return .Err("dotenv: expanded value exceeds size limit")
 		}
 		return .Ok("")
 	}
-	if raw.Len() > MAX_EXPANDED_VALUE_BYTES {
-		budget.MarkExceeded()
+	let rawLen = rawEnd - rawStart
+	if rawLen > MAX_EXPANDED_VALUE_BYTES {
+		ctx.MarkExceeded()
 		if strict {
 			return .Err("dotenv: expanded value exceeds size limit")
 		}
-		return .Ok(raw.Slice(0, MAX_EXPANDED_VALUE_BYTES))
+		return .Ok(src.Slice(rawStart, rawStart + MAX_EXPANDED_VALUE_BYTES))
 	}
-	if !budget.Charge(raw.Len()) {
+	if !ctx.Charge(rawLen) {
 		if strict {
 			return .Err("dotenv: expanded value exceeds size limit")
 		}
 		return .Ok("")
 	}
-	.Ok(raw)
+	if rawLen == 0 {
+		return .Ok("")
+	}
+	.Ok(src.Slice(rawStart, rawEnd))
 }
 
 fun ResolveEntry(
 	entry: RawEntry,
+	src: String,
+	srcBytes: Slice[U8],
 	entries: Map[String, RawEntry],
 	resolved: Map[String, String],
-	visiting: Set[String],
 	depth: I64,
 	strict: Bool,
-	budget: ^ExpansionBudget,
+	ctx: ^ExpandCtx,
 ) -> String ! String {
+	if !entry.hasSpecial {
+		return ResolveLiteralSpan(src, entry.rawStart, entry.rawEnd, ctx, strict)
+	}
 	match entry.kind {
-		.SingleQuoted => ResolveSingleQuoted(entry.raw, budget, strict)
-		.DoubleQuoted => ExpandValue(entry.raw, true, entries, resolved, visiting, depth, strict, budget)
-		.Unquoted => ExpandValue(entry.raw, false, entries, resolved, visiting, depth, strict, budget)
+		.SingleQuoted => ResolveLiteralSpan(src, entry.rawStart, entry.rawEnd, ctx, strict)
+		.DoubleQuoted => ExpandValue(
+			src,
+			srcBytes,
+			entry.rawStart,
+			entry.rawEnd,
+			true,
+			entries,
+			resolved,
+			depth,
+			strict,
+			ctx,
+		)
+		.Unquoted => ExpandValue(
+			src,
+			srcBytes,
+			entry.rawStart,
+			entry.rawEnd,
+			false,
+			entries,
+			resolved,
+			depth,
+			strict,
+			ctx,
+		)
 	}
 }
 
-fun ParseInternal(src: String, strict: Bool) -> Map[String, String] ! String {
-	let scanned = match ScanEntries(src, strict) {
+struct SinglePassVal {
+	fallback: Bool
+	val: String
+	totalBytes: I64
+}
+
+/// Optimistic single-pass expander: resolves directly against `resolved` without allocating
+/// `assignments`/`entries`/`visiting`. Sets `fallback = true` on forward ref, unset var, or limit.
+fun ExpandSinglePass(
+	src: String,
+	bytes: Slice[U8],
+	rawStart: I64,
+	rawEnd: I64,
+	unescapeDouble: Bool,
+	resolved: Map[String, String],
+	strict: Bool,
+	sb: StringBuilder,
+	initTotalBytes: I64,
+) -> SinglePassVal ! String {
+	sb.Clear()
+	sb.Reserve(rawEnd - rawStart + 32)
+	var totalBytes = initTotalBytes
+	var chunkStart = rawStart
+	var valueBytes: I64 = 0
+	var i = rawStart
+
+	for i < rawEnd {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < rawEnd {
+			if i > chunkStart {
+				let extra = i - chunkStart
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra || totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.AppendSlice(bytes[chunkStart..i])
+				valueBytes += extra
+				totalBytes += extra
+			}
+			let nxt = bytes[i + 1]
+			if nxt == b'n' || nxt == b'r' || nxt == b't' || nxt == b'"' || nxt == b'\\' || nxt == b'$' {
+				if valueBytes >= MAX_EXPANDED_VALUE_BYTES || totalBytes >= MAX_TOTAL_EXPANDED_BYTES {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				let outByte: U8 = if nxt == b'n' {
+					BYTE_LF
+				} else if nxt == b'r' {
+					BYTE_CR
+				} else if nxt == b't' {
+					b'\t'
+				} else if nxt == b'"' {
+					b'"'
+				} else if nxt == b'\\' {
+					b'\\'
+				} else {
+					b'$'
+				}
+				sb.AppendByte(outByte)
+				valueBytes += 1
+				totalBytes += 1
+			} else {
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - 2 || totalBytes > MAX_TOTAL_EXPANDED_BYTES - 2 {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.AppendSlice(bytes[i..i + 2])
+				valueBytes += 2
+				totalBytes += 2
+			}
+			i += 2
+			chunkStart = i
+			continue
+		}
+
+		if b == b'$' && i + 1 < rawEnd {
+			let nxt = bytes[i + 1]
+			if nxt == b'{' {
+				let innerStart = i + 2
+				let closeIdx = FindClosingBraceBytes(bytes, innerStart, rawEnd, unescapeDouble)
+				if closeIdx < 0 && strict {
+					return .Err(#"dotenv: unterminated variable expansion '${...'"#)
+				}
+				if closeIdx == innerStart && strict {
+					return .Err("dotenv: invalid variable name: empty expansion")
+				}
+				if closeIdx > innerStart {
+					let sepIdx = FindDefaultSepBytes(bytes, innerStart, closeIdx, unescapeDouble)
+					let varEnd = if sepIdx >= 0 { sepIdx } else { closeIdx }
+					let varName = src.Slice(innerStart, varEnd)
+					if strict && !IsValidVarNameBytes(bytes, innerStart, varEnd) {
+						return .Err("dotenv: invalid variable name: " + varName)
+					}
+					let expanded = match resolved.Get(varName) {
+						.Some(v) => v
+						.None => return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					if sepIdx >= 0 && expanded.Len() == 0 {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					if i > chunkStart {
+						let extra = i - chunkStart
+						if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra ||
+								totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+							return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+						}
+						sb.AppendSlice(bytes[chunkStart..i])
+						valueBytes += extra
+						totalBytes += extra
+					}
+					let eLen = expanded.Len()
+					if valueBytes > MAX_EXPANDED_VALUE_BYTES - eLen || totalBytes > MAX_TOTAL_EXPANDED_BYTES - eLen {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					sb.Append(expanded)
+					valueBytes += eLen
+					totalBytes += eLen
+					i = closeIdx + 1
+					chunkStart = i
+					continue
+				}
+			} else if IsVarStartByte(nxt) {
+				var end = i + 2
+				for end < rawEnd && IsVarContByte(bytes[end]) {
+					end += 1
+				}
+				let varName = src.Slice(i + 1, end)
+				let expanded = match resolved.Get(varName) {
+					.Some(v) => v
+					.None => return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				if i > chunkStart {
+					let extra = i - chunkStart
+					if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra ||
+							totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					sb.AppendSlice(bytes[chunkStart..i])
+					valueBytes += extra
+					totalBytes += extra
+				}
+				let eLen = expanded.Len()
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - eLen || totalBytes > MAX_TOTAL_EXPANDED_BYTES - eLen {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.Append(expanded)
+				valueBytes += eLen
+				totalBytes += eLen
+				i = end
+				chunkStart = i
+				continue
+			}
+		}
+
+		i += 1
+	}
+
+	if chunkStart < rawEnd {
+		let extra = rawEnd - chunkStart
+		if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra || totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+			return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+		}
+		sb.AppendSlice(bytes[chunkStart..rawEnd])
+		totalBytes += extra
+	}
+	.Ok(SinglePassVal{ fallback: false; val: sb.Build(); totalBytes: totalBytes })
+}
+
+/// Optimistic single-pass parser: parses and resolves directly into `out` without building
+/// `assignments`/`entries`/`visiting` whenever all `${VAR}` references are already defined.
+/// Returns `true` when completed, or `false` to fall back to the full 2-pass resolver.
+fun TrySinglePassParseInto(src: String, bytes: Slice[U8], strict: Bool, out: Map[String, String]) -> Bool ! String {
+	let n = bytes.Len()
+	let sb = StringBuilder.WithCapacity(128)
+	var totalBytes: I64 = 0
+	var pos: I64 = 0
+
+	if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+		pos = 3
+	}
+
+	for pos < n {
+		pos = SkipHorizontalWs(bytes, pos, n)
+		if pos >= n {
+			break
+		}
+		let ch = bytes[pos]
+		if ch == BYTE_LF {
+			pos += 1
+			continue
+		}
+		if ch == b'#' {
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		if HasExportPrefix(bytes, pos, n) {
+			pos = SkipHorizontalWs(bytes, pos + 7, n)
+		}
+		let keyStart = pos
+		var eqPos: I64 = -1
+		for pos < n {
+			let b = bytes[pos]
+			if b == b'=' {
+				eqPos = pos
+				break
+			}
+			if b == BYTE_LF {
+				break
+			}
+			pos += 1
+		}
+		if eqPos < 0 {
+			if strict {
+				return .Err("dotenv: invalid line: missing '='")
+			}
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		var kStart = keyStart
+		var kEnd = eqPos
+		for kStart < kEnd && IsSpaceByte(bytes[kStart]) {
+			kStart += 1
+		}
+		for kEnd > kStart && IsSpaceByte(bytes[kEnd - 1]) {
+			kEnd -= 1
+		}
+		if kStart >= kEnd {
+			if strict {
+				return .Err("dotenv: invalid variable name: empty key")
+			}
+			pos = SkipToEndOfLine(bytes, eqPos + 1, n)
+			continue
+		}
+		let key = src.Slice(kStart, kEnd)
+		if strict && !IsValidVarNameBytes(bytes, kStart, kEnd) {
+			return .Err("dotenv: invalid variable name: " + key)
+		}
+
+		pos = SkipHorizontalWs(bytes, eqPos + 1, n)
+		if pos >= n || bytes[pos] == BYTE_LF {
+			out.Set(key, "")
+			if pos < n {
+				pos += 1
+			}
+			continue
+		}
+		let first = bytes[pos]
+		if first == b'"' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			var hasSpecial = false
+			for i < n {
+				let b = bytes[i]
+				if b == b'\\' && i + 1 < n {
+					hasSpecial = true
+					i += 2
+					continue
+				}
+				if b == b'"' {
+					closed = true
+					break
+				}
+				if b == b'$' {
+					hasSpecial = true
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated double-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			if !hasSpecial {
+				let vLen = valEnd - valStart
+				if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+					return .Ok(false)
+				}
+				totalBytes += vLen
+				out.Set(key, if vLen == 0 {
+					""
+				} else {
+					src.Slice(valStart, valEnd)
+				})
+			} else {
+				let res = try ExpandSinglePass(src, bytes, valStart, valEnd, true, out, strict, sb, totalBytes)
+				if res.fallback {
+					return .Ok(false)
+				}
+				totalBytes = res.totalBytes
+				out.Set(key, res.val)
+			}
+		} else if first == b'\'' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				if bytes[i] == b'\'' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated single-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let vLen = valEnd - valStart
+			if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+				return .Ok(false)
+			}
+			totalBytes += vLen
+			out.Set(key, if vLen == 0 {
+				""
+			} else {
+				src.Slice(valStart, valEnd)
+			})
+		} else {
+			let afterEq = eqPos + 1
+			var i = afterEq
+			var valEnd: I64 = -1
+			var hasSpecial = false
+			for i < n && bytes[i] != BYTE_LF {
+				let b = bytes[i]
+				if valEnd < 0 {
+					if b == b'#' && i > afterEq && IsSpaceByte(bytes[i - 1]) {
+						valEnd = i
+					} else if b == b'$' {
+						hasSpecial = true
+					}
+				}
+				i += 1
+			}
+			let rawLimit = if valEnd >= 0 { valEnd } else { i }
+			var vStart = afterEq
+			var vEnd = rawLimit
+			for vStart < vEnd && IsSpaceByte(bytes[vStart]) {
+				vStart += 1
+			}
+			for vEnd > vStart && IsSpaceByte(bytes[vEnd - 1]) {
+				vEnd -= 1
+			}
+			pos = if i < n { i + 1 } else { n }
+			if !hasSpecial {
+				let vLen = vEnd - vStart
+				if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+					return .Ok(false)
+				}
+				totalBytes += vLen
+				out.Set(key, if vLen == 0 {
+					""
+				} else {
+					src.Slice(vStart, vEnd)
+				})
+			} else {
+				let res = try ExpandSinglePass(src, bytes, vStart, vEnd, false, out, strict, sb, totalBytes)
+				if res.fallback {
+					return .Ok(false)
+				}
+				totalBytes = res.totalBytes
+				out.Set(key, res.val)
+			}
+		}
+	}
+	.Ok(true)
+}
+
+fun ParseInternalInto(src: String, strict: Bool, out: Map[String, String]) -> Unit ! String {
+	let bytes = src.Bytes()
+	if try TrySinglePassParseInto(src, bytes, strict, out) {
+		return .Ok(.())
+	}
+	out.Clear()
+	let scanned = match ScanEntries(src, bytes, strict) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
 	let assignments = scanned.assignments
 	let entries = scanned.entries
-	let resolved: Map[String, String] = [:]
-	let visiting: Set[String] = []
-	let budget: ^ExpansionBudget = box ExpansionBudget{ totalBytes: 0; exceeded: false }
+	let ctx: ^ExpandCtx = box ExpandCtx.New()
 
-	for entry in assignments {
+	var i: I64 = 0
+	for i < assignments.Len() {
+		let entry = assignments[i]
 		let key = entry.key
-		visiting.Add(key)
-		let valRes = ResolveEntry(entry, entries, resolved, visiting, 0, strict, budget)
-		_ = visiting.Delete(key)
+		ctx.PushVisit(key)
+		let valRes = ResolveEntry(entry, src, bytes, entries, out, 0, strict, ctx)
+		ctx.PopVisit()
 		match valRes {
-			.Ok(v) => resolved.Set(key, v)
+			.Ok(v) => out.Set(key, v)
 			.Err(e) => return .Err(e)
 		}
+		i += 1
 	}
+	.Ok(.())
+}
 
-	.Ok(resolved)
+/// Parses `.env` formatted text strictly into `dst`, leaving `dst` unchanged on error.
+pub fun ParseStrictInto(src: String, dst: Map[String, String]) -> Unit ! String {
+	if dst.Len() == 0 {
+		match ParseInternalInto(src, true, dst) {
+			.Ok(_) => return .Ok(.())
+			.Err(e) => {
+				dst.Clear()
+				return .Err(e)
+			}
+		}
+	}
+	let est = if src.Len() / 32 > 8 {
+		src.Len() / 32
+	} else {
+		8
+	}
+	let tmp = Map[String, String].WithCapacity(est)
+	try ParseInternalInto(src, true, tmp)
+	for k, v in tmp {
+		dst.Set(k, v)
+	}
+	.Ok(.())
+}
+
+/// Parses `.env` formatted UTF-8 bytes strictly into `dst`, leaving `dst` unchanged on error.
+pub fun ParseSliceStrictInto(bytes: Slice[U8], dst: Map[String, String]) -> Unit ! String {
+	ParseStrictInto(String.FromBytes(bytes), dst)
+}
+
+/// Parses `.env` formatted UTF-8 bytes strictly into a `Map[String, String]`, returning an error
+/// on malformed syntax, circular variable references, or expansion depth/size overflow.
+pub fun ParseSliceStrict(bytes: Slice[U8]) -> Map[String, String] ! String {
+	ParseStrict(String.FromBytes(bytes))
+}
+
+/// Parses `.env` formatted UTF-8 bytes leniently into a `Map[String, String]`.
+pub fun ParseSlice(bytes: Slice[U8]) -> Map[String, String] {
+	Parse(String.FromBytes(bytes))
 }
 
 /// Parses `.env` formatted text into a `Map[String, String]`, returning an error on circular
 /// variable references or expansion depth overflow (`> 16`).
 pub fun ParseStrict(src: String) -> Map[String, String] ! String {
-	ParseInternal(src, true)
+	let est = if src.Len() / 32 > 8 {
+		src.Len() / 32
+	} else {
+		8
+	}
+	let resolved = Map[String, String].WithCapacity(est)
+	try ParseInternalInto(src, true, resolved)
+	.Ok(resolved)
 }
 
 /// Legacy lenient parser: parses `.env` formatted text into a `Map[String, String]`.
@@ -720,16 +1275,22 @@ pub fun ParseStrict(src: String) -> Map[String, String] ! String {
 /// (`> 16`) are swallowed and resolved best-effort, returning a partial map (or an empty
 /// map on a top-level error) instead of an error. Prefer `ParseStrict` or `LoadFile`.
 pub fun Parse(src: String) -> Map[String, String] {
-	match ParseInternal(src, false) {
-		.Ok(m) => m
+	let est = if src.Len() / 32 > 8 {
+		src.Len() / 32
+	} else {
+		8
+	}
+	let resolved = Map[String, String].WithCapacity(est)
+	match ParseInternalInto(src, false, resolved) {
+		.Ok(_) => resolved
 		.Err(_) => [:]
 	}
 }
 
 /// Looks up `key` in the parsed `.env` map first, then process environment (when `BuildTarget.HAS_PROCESS` is enabled), then `fallback`.
 pub fun GetOr(env: Map[String, String], key: String, fallback: String) -> String {
-	if env.Has(key) {
-		return env.GetOr(key, fallback)
+	if let .Some(v) = env.Get(key) {
+		return v
 	}
 	let sys = ReadProcessEnv(key)
 	if sys != "" {

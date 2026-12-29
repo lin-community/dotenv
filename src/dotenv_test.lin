@@ -468,3 +468,120 @@ fun BenchDotenvParse(b: ^testing.Bench) {
 	b.SetBytes(payload.Len())
 	b.Iter { => b.Keep(Parse(payload)) }
 }
+
+@Bench
+fun BenchDotenvParseStrictInto(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	sb.Append("BASE_HOST=db.internal\nBASE_PORT=5432\n")
+	var i = 0
+	for i < 32 {
+		sb.Append("export SERVICE_")
+		sb.AppendI64(i)
+		sb.Append(#"="postgres://${BASE_HOST}:${BASE_PORT}/svc_"#)
+		sb.AppendI64(i)
+		sb.Append("\" # service entry\n")
+		i += 1
+	}
+	let payload = sb.Build()
+	let dst = Map[String, String].WithCapacity(64)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		dst.Clear()
+		match ParseStrictInto(payload, dst) {
+			.Ok(_) => b.Keep(dst.Len())
+			.Err(e) => panic ("bench ParseStrictInto failed: " + e)
+		}
+	}
+}
+
+@Bench
+fun BenchDotenvParsePlain(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 64 {
+		sb.Append("APP_KEY_")
+		sb.AppendI64(i)
+		sb.Append("=value_payload_")
+		sb.AppendI64(i)
+		sb.Append(" # comment\n")
+		i += 1
+	}
+	let payload = sb.Build()
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		match ParseStrict(payload) {
+			.Ok(m) => b.Keep(m.Len())
+			.Err(e) => panic ("bench ParsePlain failed: " + e)
+		}
+	}
+}
+
+@Test
+fun TestDotenvParseSliceAndStrictIntoAtomic(t: ^testing.Test) {
+	let payload = #"""
+		HOST=127.0.0.1
+		PORT=5432
+		DSN="postgres://${HOST}:${PORT}/db"
+		LATER_REF=${LATER}/ok
+		LATER=tail
+		DEFAULTED=${UNSET_98765:-fallback}
+		"""#
+	let direct: Map[String, String] = match ParseStrict(payload) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("ParseStrict failed: " + e)
+			[:]
+		}
+	}
+	let fromSlice: Map[String, String] = match ParseSliceStrict(payload.Bytes()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("ParseSliceStrict failed: " + e)
+			[:]
+		}
+	}
+	let fromSliceLenient = ParseSlice(payload.Bytes())
+	t.Equal(fromSlice.Len(), direct.Len(), "ParseSliceStrict len parity")
+	t.Equal(fromSliceLenient.Len(), direct.Len(), "ParseSlice len parity")
+	for k, v in direct {
+		t.Equal(fromSlice.GetOr(k, ""), v, "ParseSliceStrict value parity for " + k)
+		t.Equal(fromSliceLenient.GetOr(k, ""), v, "ParseSlice value parity for " + k)
+	}
+
+	// ParseStrictInto on empty dst + atomic rollback on error.
+	let dst: Map[String, String] = [:]
+	match ParseStrictInto(payload, dst) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ParseStrictInto empty dst failed: " + e)
+	}
+	t.Equal(dst.GetOr("DSN", ""), "postgres://127.0.0.1:5432/db")
+	t.Equal(dst.GetOr("LATER_REF", ""), "tail/ok")
+	t.Equal(dst.GetOr("DEFAULTED", ""), "fallback")
+
+	// Pre-existing key in dst must NOT mask a self-cycle in src, and dst must remain untouched on error!
+	let pre: Map[String, String] = ["A": "existing_val", "KEEP": "yes"]
+	match ParseStrictInto("B=1\nA=\${A}\n", pre) {
+		.Ok(_) => t.Fail("expected circular reference error even when dst already contains A")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+	t.Equal(pre.Len(), 2, "dst len unchanged on error")
+	t.Equal(pre.GetOr("A", ""), "existing_val", "pre-existing key A intact")
+	t.Equal(pre.GetOr("KEEP", ""), "yes", "pre-existing key KEEP intact")
+
+	// ParseSliceStrictInto merges into non-empty dst on success.
+	match ParseSliceStrictInto(b"NEW_KEY=42\nA=updated\n", pre) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ParseSliceStrictInto merge failed: " + e)
+	}
+	t.Equal(pre.GetOr("KEEP", ""), "yes")
+	t.Equal(pre.GetOr("NEW_KEY", ""), "42")
+	t.Equal(pre.GetOr("A", ""), "updated")
+
+	// Empty dst rolls back completely on mid-file error.
+	let emptyDst: Map[String, String] = [:]
+	match ParseStrictInto("GOOD=1\nBAD_LINE_NO_EQUALS\n", emptyDst) {
+		.Ok(_) => t.Fail("expected missing '=' error")
+		.Err(e) => t.Assert(e.Contains("missing '='"), e)
+	}
+	t.Equal(emptyDst.Len(), 0, "empty dst cleared on error")
+}
