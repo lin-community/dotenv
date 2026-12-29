@@ -341,6 +341,116 @@ fun TestDotenvParseStrictRejectsMalformedLines(t: ^testing.Test) {
 	t.Equal(lenient.GetOr("1BAD", ""), "still_accepted")
 }
 
+@Test
+fun TestDotenvBomCrlfEscapesAndInlineComments(t: ^testing.Test) {
+	// UTF-8 BOM + CRLF + inline comments (outside vs inside quotes) + empty values
+	let bomBytes: List[U8] = [0xEFu8, 0xBBu8, 0xBFu8]
+	let bom = String.FromBytes(bomBytes)
+	let src = bom + "EMPTY_COMMENT= # inline comment yields empty\r\n" + "HASH_VAL=#fff\r\n" +
+		"QUOTED_HASH=\"keep # inside\" # comment after quote\r\n" +
+		"SINGLE_HASH='keep # single' # comment after single\r\n" +
+		"ESCAPES=\"line1\\nline2\\r\\t\\\"quoted\\\"\\\\end\"\r\n" +
+		"SINGLE_RAW='line1\\nline2\\r\\t\\\"raw\\\"\\\\end'\r\n" +
+		"export EXPORTED_KEY=exported_val # trailing\r\n" + "PLAIN_EMPTY=\r\n"
+
+	let env: Map[String, String] = match ParseStrict(src) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("unexpected ParseStrict error: " + e)
+			[:]
+		}
+	}
+	t.Equal(env.GetOr("EMPTY_COMMENT", "wrong"), "")
+	t.Equal(env.GetOr("HASH_VAL", ""), "#fff")
+	t.Equal(env.GetOr("QUOTED_HASH", ""), "keep # inside")
+	t.Equal(env.GetOr("SINGLE_HASH", ""), "keep # single")
+	t.Equal(env.GetOr("ESCAPES", ""), "line1\nline2\r\t\"quoted\"\\end")
+	t.Equal(env.GetOr("SINGLE_RAW", ""), #"line1\nline2\r\t\"raw\"\\end"#)
+	t.Equal(env.GetOr("EXPORTED_KEY", ""), "exported_val")
+	t.Equal(env.GetOr("PLAIN_EMPTY", "wrong"), "")
+
+	// BOM before a comment line
+	let bomComment = bom + "# header comment\nFIRST=ok\n"
+	match ParseStrict(bomComment) {
+		.Ok(m) => t.Equal(m.GetOr("FIRST", ""), "ok")
+		.Err(e) => t.Fail("BOM before comment failed: " + e)
+	}
+}
+
+@Test
+fun TestDotenvCyclicAndStrictMalformedGuards(t: ^testing.Test) {
+	// 3-way cycle A -> B -> C -> A
+	let triCycle = #"A=${B}\#nB=${C}\#nC=${A}\#n"#
+	match ParseStrict(triCycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject 3-way cycle")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+	// Short syntax $VAR cycle
+	let shortCycle = "A=$B\nB=$A\n"
+	match ParseStrict(shortCycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject $VAR mutual cycle")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+	// Cycle via default fallback
+	let defaultCycle = #"A=${UNSET_VAR_777:-${B}}\#nB=${A}\#n"#
+	match ParseStrict(defaultCycle) {
+		.Ok(_) => t.Fail("ParseStrict must reject cycle through default fallback")
+		.Err(e) => t.Assert(e.Contains("circular"), e)
+	}
+
+	// Trailing garbage after closing quote, empty ${}, unclosed ${VAR, invalid keys
+	for bad in [
+		#"A="hello" garbage\#n"#,
+		"A='hello' garbage\n",
+		"A=\${}\n",
+		"A=\${UNCLOSED\n",
+		"A-B=1\n",
+		"A.B=1\n",
+	] {
+		match ParseStrict(bad) {
+			.Ok(_) => t.Fail("ParseStrict must reject malformed input: " + bad)
+			.Err(_) => {}
+		}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun DotenvRaceWorker(payload: String, iters: I64) -> Bool {
+	var i = 0
+	for i < iters {
+		match ParseStrict(payload) {
+			.Ok(m) => {
+				if m.GetOr("DSN", "") != "postgres://db.local:5432/app" {
+					return false
+				}
+			}
+			.Err(_) => return false
+		}
+		i += 1
+	}
+	true
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestDotenvConcurrentRace(t: ^testing.Test) {
+	let payload = #"""
+		HOST=db.local
+		PORT=5432
+		DSN="postgres://${HOST}:${PORT}/${DB_NAME:-app}"
+
+		"""#
+	let tasks: List[Task[Bool]] = []
+	var w = 0
+	for w < 4 {
+		tasks.Push(spawn { DotenvRaceWorker(payload, 200) })
+		w += 1
+	}
+	for task in tasks {
+		t.Assert(task.Join(), "concurrent dotenv worker failed")
+	}
+}
+
 @Bench
 fun BenchDotenvParse(b: ^testing.Bench) {
 	let sb = StringBuilder.New()

@@ -140,6 +140,25 @@ fun StripInlineComment(raw: String) -> String {
 	TrimWs(raw)
 }
 
+fun CheckTrailingAfterQuote(src: String, startPos: I64, key: String, strict: Bool) -> I64 ! String {
+	let n = src.Len()
+	let p = SkipHorizontalWs(src, startPos)
+	if p >= n {
+		return .Ok(n)
+	}
+	let ch = src.ByteAt(p)
+	if ch == BYTE_LF {
+		return .Ok(p + 1)
+	}
+	if ch == b'#' {
+		return .Ok(SkipToEndOfLine(src, p))
+	}
+	if strict {
+		return .Err("dotenv: unexpected trailing characters after quoted value for key " + key)
+	}
+	.Ok(SkipToEndOfLine(src, p))
+}
+
 // Single-pass scanner supporting `export ` prefix, multi-line single/double quotes, and inline comments.
 fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 	let n = src.Len()
@@ -237,7 +256,7 @@ fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 			}
 			let rawVal = src.Slice(valStart, i)
 			if closed {
-				pos = SkipToEndOfLine(src, i + 1)
+				pos = try CheckTrailingAfterQuote(src, i + 1, key, strict)
 			} else {
 				pos = n
 			}
@@ -260,7 +279,7 @@ fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 			}
 			let rawVal = src.Slice(valStart, i)
 			if closed {
-				pos = SkipToEndOfLine(src, i + 1)
+				pos = try CheckTrailingAfterQuote(src, i + 1, key, strict)
 			} else {
 				pos = n
 			}
@@ -268,12 +287,12 @@ fun ScanEntries(src: String, strict: Bool) -> ScanResult ! String {
 			assignments.Push(entry)
 			entries.Set(key, entry)
 		} else {
-			let valStart = pos
 			var i = pos
 			for i < n && src.ByteAt(i) != BYTE_LF {
 				i += 1
 			}
-			let rawVal = StripInlineComment(src.Slice(valStart, i))
+			// Pass slice starting right after '=' so `KEY= # comment` has leading space before '#'.
+			let rawVal = StripInlineComment(src.Slice(eqPos + 1, i))
 			pos = if i < n { i + 1 } else { n }
 			let entry = RawEntry{ key: key; raw: rawVal; kind: .Unquoted }
 			assignments.Push(entry)
@@ -487,6 +506,12 @@ fun ExpandValue(
 			let nxt = raw.ByteAt(i + 1)
 			if nxt == b'{' {
 				let closeIdx = FindClosingBrace(raw, i + 2, unescapeDouble)
+				if closeIdx < 0 && strict {
+					return .Err(#"dotenv: unterminated variable expansion '${...'"#)
+				}
+				if closeIdx == i + 2 && strict {
+					return .Err("dotenv: invalid variable name: empty expansion")
+				}
 				if closeIdx > i + 2 {
 					if i > chunkStart {
 						let added = TryAppend(sb, budget, valueBytes, raw.Slice(chunkStart, i))
