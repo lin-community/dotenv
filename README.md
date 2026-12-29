@@ -1,6 +1,12 @@
 # dotenv
 
+English | [简体中文](README.zh-CN.md)
+
 Lightweight, zero-dependency `.env` parser and loader for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Requirements
+
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
 
 ## Installation
 
@@ -8,7 +14,7 @@ Add `lin-community/dotenv` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/dotenv" = "0.1.4"
+"lin-community/dotenv" = "0.1.5"
 ```
 
 Then fetch and build:
@@ -40,6 +46,7 @@ pub fun Main() -> I64 {
 - `ParseStrict(src)` parses strictly and returns `Err` on circular variable references or expansion depth overflow.
 - `Parse(src)` is the legacy lenient API: it is non-strict and swallows errors — circular references and depth overflow are resolved best-effort into a partial map (or an empty map) instead of returning an error. Use `ParseStrict` or `LoadFile` for new code.
 - `GetOr(env, key, fallback)` looks up the parsed map first, then the process environment, then `fallback`.
+- Uses inline `export ` prefix checking with overflow-safe subtraction bounds and pre-sized assignment lists.
 
 ## License
 
