@@ -1,8 +1,5 @@
 //! Lightweight, zero-dependency `.env` parser and loader for Lin.
 
-import std.fs
-import std.os
-
 // Maximum nested `${VAR}` expansion depth to prevent stack/memory blowup on deep chains.
 const MAX_EXPAND_DEPTH: I64 = 16
 // Maximum bytes for a single expanded value (1 MiB) and cumulative expansion work per file (8 MiB).
@@ -379,7 +376,7 @@ fun LookupAndResolve(
 			.Err(e) => return .Err(e)
 		}
 	}
-	.Ok(os.Env(varName))
+	.Ok(ReadProcessEnv(varName))
 }
 
 fun TryAppend(sb: StringBuilder, budget: ^ExpansionBudget, valueBytes: I64, text: String) -> I64 {
@@ -704,27 +701,12 @@ pub fun Parse(src: String) -> Map[String, String] {
 	}
 }
 
-/// Reads and parses a `.env` file from disk using the strict parser.
-///
-/// Returns `.Err` when the file is missing or unreadable, or when `ParseStrict` reports
-/// a circular variable reference or expansion depth overflow.
-pub fun LoadFile(path: String) -> Map[String, String] ! String {
-	if !fs.Exists(path) {
-		return .Err("dotenv: file not found: " + path)
-	}
-	let content = match fs.ReadText(path) {
-		.Ok(s) => s
-		.Err(e) => return .Err("dotenv: " + e.ToString())
-	}
-	ParseStrict(content)
-}
-
-/// Looks up `key` in the parsed `.env` map first, then process environment, then `fallback`.
+/// Looks up `key` in the parsed `.env` map first, then process environment (when `BuildTarget.HAS_PROCESS` is enabled), then `fallback`.
 pub fun GetOr(env: Map[String, String], key: String, fallback: String) -> String {
 	if env.Has(key) {
 		return env.GetOr(key, fallback)
 	}
-	let sys = os.Env(key)
+	let sys = ReadProcessEnv(key)
 	if sys != "" {
 		return sys
 	}

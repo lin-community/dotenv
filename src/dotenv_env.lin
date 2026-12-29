@@ -1,0 +1,9 @@
+//! Process environment lookup (requires `BuildTarget.HAS_PROCESS`).
+
+@file:When(BuildTarget.HAS_PROCESS)
+
+import std.os
+
+fun ReadProcessEnv(name: String) -> String {
+	os.Env(name)
+}

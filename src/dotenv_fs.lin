@@ -1,0 +1,20 @@
+//! Filesystem `.env` loader (requires `BuildTarget.HAS_FS`).
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+
+/// Reads and parses a `.env` file from disk using the strict parser.
+///
+/// Returns `.Err` when the file is missing or unreadable, or when `ParseStrict` reports
+/// a circular variable reference or expansion depth overflow.
+pub fun LoadFile(path: String) -> Map[String, String] ! String {
+	if !fs.Exists(path) {
+		return .Err("dotenv: file not found: " + path)
+	}
+	let content = match fs.ReadText(path) {
+		.Ok(s) => s
+		.Err(e) => return .Err("dotenv: " + e.ToString())
+	}
+	ParseStrict(content)
+}

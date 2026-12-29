@@ -1,0 +1,7 @@
+//! No-op process environment lookup for targets without `BuildTarget.HAS_PROCESS` (e.g. `js-none`).
+
+@file:When(!BuildTarget.HAS_PROCESS)
+
+fun ReadProcessEnv(_name: String) -> String {
+	""
+}
