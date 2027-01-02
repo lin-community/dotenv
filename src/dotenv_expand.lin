@@ -1,0 +1,372 @@
+//! Full 2-pass recursive variable expansion with cycle detection and size/depth caps.
+
+fun LookupAndResolve(
+	varName: String,
+	src: String,
+	srcBytes: Slice[U8],
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	depth: I64,
+	strict: Bool,
+	ctx: ^ExpandCtx,
+) -> String ! String {
+	if let .Some(v) = resolved.Get(varName) {
+		return .Ok(v)
+	}
+	if ctx.IsVisiting(varName) {
+		if strict {
+			return .Err("dotenv: circular variable reference: " + varName)
+		}
+		return .Ok("")
+	}
+	if depth >= MAX_EXPAND_DEPTH {
+		if strict {
+			return .Err("dotenv: variable expansion depth limit exceeded at " + varName)
+		}
+		return .Ok("")
+	}
+	if let .Some(entry) = entries.Get(varName) {
+		ctx.PushVisit(varName)
+		let valRes = ResolveEntry(entry, src, srcBytes, entries, resolved, depth + 1, strict, ctx)
+		ctx.PopVisit()
+		match valRes {
+			.Ok(v) => {
+				resolved.Set(varName, v)
+				return .Ok(v)
+			}
+			.Err(e) => return .Err(e)
+		}
+	}
+	.Ok(ReadProcessEnv(varName))
+}
+
+@Inline
+fun TryAppendSlice(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, chunk: Slice[U8]) -> I64 {
+	if ctx.exceeded {
+		return -1
+	}
+	let extra = chunk.Len()
+	if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra {
+		ctx.MarkExceeded()
+		return -1
+	}
+	if !ctx.Charge(extra) {
+		return -1
+	}
+	sb.AppendSlice(chunk)
+	valueBytes + extra
+}
+
+@Inline
+fun TryAppendStr(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, text: String) -> I64 {
+	if ctx.exceeded {
+		return -1
+	}
+	let extra = text.Len()
+	if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra {
+		ctx.MarkExceeded()
+		return -1
+	}
+	if !ctx.Charge(extra) {
+		return -1
+	}
+	sb.Append(text)
+	valueBytes + extra
+}
+
+@Inline
+fun TryAppendByte(sb: StringBuilder, ctx: ^ExpandCtx, valueBytes: I64, b: U8) -> I64 {
+	if ctx.exceeded {
+		return -1
+	}
+	if valueBytes >= MAX_EXPANDED_VALUE_BYTES {
+		ctx.MarkExceeded()
+		return -1
+	}
+	if !ctx.Charge(1) {
+		return -1
+	}
+	sb.AppendByte(b)
+	valueBytes + 1
+}
+
+fun ExpandValue(
+	src: String,
+	srcBytes: Slice[U8],
+	rawStart: I64,
+	rawEnd: I64,
+	unescapeDouble: Bool,
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	depth: I64,
+	strict: Bool,
+	ctx: ^ExpandCtx,
+) -> String ! String {
+	if ctx.exceeded {
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
+		return .Ok("")
+	}
+	let sb = if depth == 0 {
+		ctx.topSb.Clear()
+		ctx.topSb
+	} else {
+		StringBuilder.WithCapacity(rawEnd - rawStart)
+	}
+	var chunkStart = rawStart
+	var valueBytes: I64 = 0
+	var i = rawStart
+
+	for i < rawEnd {
+		let b = srcBytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < rawEnd {
+			if i > chunkStart {
+				let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
+				if added < 0 {
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
+					return .Ok(sb.Build())
+				}
+				valueBytes = added
+			}
+			let nxt = srcBytes[i + 1]
+			if nxt == b'n' || nxt == b'r' || nxt == b't' || nxt == b'"' || nxt == b'\\' || nxt == b'$' {
+				let outByte: U8 = if nxt == b'n' {
+					BYTE_LF
+				} else if nxt == b'r' {
+					BYTE_CR
+				} else if nxt == b't' {
+					b'\t'
+				} else if nxt == b'"' {
+					b'"'
+				} else if nxt == b'\\' {
+					b'\\'
+				} else {
+					b'$'
+				}
+				let added = TryAppendByte(sb, ctx, valueBytes, outByte)
+				if added < 0 {
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
+					return .Ok(sb.Build())
+				}
+				valueBytes = added
+			} else {
+				let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[i..i + 2])
+				if added < 0 {
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
+					return .Ok(sb.Build())
+				}
+				valueBytes = added
+			}
+			i += 2
+			chunkStart = i
+			continue
+		}
+
+		if b == b'$' && i + 1 < rawEnd {
+			let nxt = srcBytes[i + 1]
+			if nxt == b'{' {
+				let innerStart = i + 2
+				let closeIdx = FindClosingBraceBytes(srcBytes, innerStart, rawEnd, unescapeDouble)
+				if closeIdx < 0 && strict {
+					return .Err(#"dotenv: unterminated variable expansion '${...'"#)
+				}
+				if closeIdx == innerStart && strict {
+					return .Err("dotenv: invalid variable name: empty expansion")
+				}
+				if closeIdx > innerStart {
+					if i > chunkStart {
+						let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
+						if added < 0 {
+							if strict {
+								return .Err("dotenv: expanded value exceeds size limit")
+							}
+							return .Ok(sb.Build())
+						}
+						valueBytes = added
+					}
+					let sepIdx = FindDefaultSepBytes(srcBytes, innerStart, closeIdx, unescapeDouble)
+					let varEnd = if sepIdx >= 0 { sepIdx } else { closeIdx }
+					let varName = src.Slice(innerStart, varEnd)
+					if strict && !IsValidVarNameBytes(srcBytes, innerStart, varEnd) {
+						return .Err("dotenv: invalid variable name: " + varName)
+					}
+					let expanded = match LookupAndResolve(varName, src, srcBytes, entries, resolved, depth, strict, ctx) {
+						.Ok(v) => v
+						.Err(e) => return .Err(e)
+					}
+					if sepIdx >= 0 && expanded.Len() == 0 {
+						let defStart = sepIdx + 2
+						if depth + 1 >= MAX_EXPAND_DEPTH {
+							if strict {
+								return .Err("dotenv: variable expansion depth limit exceeded in default value of " + varName)
+							}
+							let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[defStart..closeIdx])
+							if added < 0 {
+								return .Ok(sb.Build())
+							}
+							valueBytes = added
+						} else {
+							let defaultRes = ExpandValue(
+								src,
+								srcBytes,
+								defStart,
+								closeIdx,
+								unescapeDouble,
+								entries,
+								resolved,
+								depth + 1,
+								strict,
+								ctx,
+							)
+							match defaultRes {
+								.Ok(v) => {
+									let added = TryAppendStr(sb, ctx, valueBytes, v)
+									if added < 0 {
+										if strict {
+											return .Err("dotenv: expanded value exceeds size limit")
+										}
+										return .Ok(sb.Build())
+									}
+									valueBytes = added
+								}
+								.Err(e) => return .Err(e)
+							}
+						}
+					} else {
+						let added = TryAppendStr(sb, ctx, valueBytes, expanded)
+						if added < 0 {
+							if strict {
+								return .Err("dotenv: expanded value exceeds size limit")
+							}
+							return .Ok(sb.Build())
+						}
+						valueBytes = added
+					}
+					i = closeIdx + 1
+					chunkStart = i
+					continue
+				}
+			} else if IsVarStartByte(nxt) {
+				if i > chunkStart {
+					let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..i])
+					if added < 0 {
+						if strict {
+							return .Err("dotenv: expanded value exceeds size limit")
+						}
+						return .Ok(sb.Build())
+					}
+					valueBytes = added
+				}
+				var end = i + 2
+				for end < rawEnd && IsVarContByte(srcBytes[end]) {
+					end += 1
+				}
+				let varName = src.Slice(i + 1, end)
+				let expanded = match LookupAndResolve(varName, src, srcBytes, entries, resolved, depth, strict, ctx) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				let added = TryAppendStr(sb, ctx, valueBytes, expanded)
+				if added < 0 {
+					if strict {
+						return .Err("dotenv: expanded value exceeds size limit")
+					}
+					return .Ok(sb.Build())
+				}
+				valueBytes = added
+				i = end
+				chunkStart = i
+				continue
+			}
+		}
+
+		i += 1
+	}
+
+	if chunkStart < rawEnd {
+		let added = TryAppendSlice(sb, ctx, valueBytes, srcBytes[chunkStart..rawEnd])
+		if added < 0 {
+			if strict {
+				return .Err("dotenv: expanded value exceeds size limit")
+			}
+			return .Ok(sb.Build())
+		}
+	}
+	.Ok(sb.Build())
+}
+
+fun ResolveLiteralSpan(src: String, rawStart: I64, rawEnd: I64, ctx: ^ExpandCtx, strict: Bool) -> String ! String {
+	if ctx.exceeded {
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
+		return .Ok("")
+	}
+	let rawLen = rawEnd - rawStart
+	if rawLen > MAX_EXPANDED_VALUE_BYTES {
+		ctx.MarkExceeded()
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
+		return .Ok(src.Slice(rawStart, rawStart + MAX_EXPANDED_VALUE_BYTES))
+	}
+	if !ctx.Charge(rawLen) {
+		if strict {
+			return .Err("dotenv: expanded value exceeds size limit")
+		}
+		return .Ok("")
+	}
+	if rawLen == 0 {
+		return .Ok("")
+	}
+	.Ok(src.Slice(rawStart, rawEnd))
+}
+
+fun ResolveEntry(
+	entry: RawEntry,
+	src: String,
+	srcBytes: Slice[U8],
+	entries: Map[String, RawEntry],
+	resolved: Map[String, String],
+	depth: I64,
+	strict: Bool,
+	ctx: ^ExpandCtx,
+) -> String ! String {
+	if !entry.hasSpecial {
+		return ResolveLiteralSpan(src, entry.rawStart, entry.rawEnd, ctx, strict)
+	}
+	match entry.kind {
+		.SingleQuoted => ResolveLiteralSpan(src, entry.rawStart, entry.rawEnd, ctx, strict)
+		.DoubleQuoted => ExpandValue(
+			src,
+			srcBytes,
+			entry.rawStart,
+			entry.rawEnd,
+			true,
+			entries,
+			resolved,
+			depth,
+			strict,
+			ctx,
+		)
+		.Unquoted => ExpandValue(
+			src,
+			srcBytes,
+			entry.rawStart,
+			entry.rawEnd,
+			false,
+			entries,
+			resolved,
+			depth,
+			strict,
+			ctx,
+		)
+	}
+}

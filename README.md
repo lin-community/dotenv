@@ -14,7 +14,7 @@ Add `lin-community/dotenv` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/dotenv" = "0.1.7"
+"lin-community/dotenv" = "0.1.9"
 ```
 
 Then fetch and build:
@@ -52,13 +52,13 @@ pub fun Main() -> I64 {
 
 ## Performance Baselines
 
-Measured with the official `Lin 0.22.0-rc.1` toolchain (`lin bench --opt speed --samples 5 --time 200ms`) on `aarch64-macos`:
+Measured with the official `Lin 0.22.0` toolchain (`lin bench --opt speed --time 100ms --samples 3 .`) on `aarch64-macos` (`v0.1.9`):
 
-| Benchmark | `0.1.6` Median | `0.1.7` Median | Speedup | Throughput | `0.1.7` B/op | `0.1.7` allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchDotenvParse` (34 keys, 64 `${VAR}` expansions) | 49.2 us (18.7 KB / 126a) | 20.7 us | **2.38×** | 118.6 MB/s | 8.3 KB | 37 |
-| `BenchDotenvParseStrictInto` (reusable `Map`) | — | 23.3 us | **2.11×** | 105.5 MB/s | 4.1 KB | 33 |
-| `BenchDotenvParsePlain` (64 plain keys) | — | 12.8 us | — | 180.3 MB/s | 4.4 KB | 6 |
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchDotenvParse` (34 keys, 64 `${VAR}` expansions) | `24.7 us` | `99.5 MB/s` | `8.2 KB` | `37` |
+| `BenchDotenvParseStrictInto` (reusable `Map`) | `31.5 us` | `78.0 MB/s` | `4.0 KB` | `33` |
+| `BenchDotenvParsePlain` (64 plain keys) | `17.8 us` | `129.3 MB/s` | `4.5 KB` | `6` |
 
 ## License
 

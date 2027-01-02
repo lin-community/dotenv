@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-"lin-community/dotenv" = "0.1.7"
+"lin-community/dotenv" = "0.1.9"
 ```
 
 拉取依赖并构建：
@@ -52,13 +52,13 @@ pub fun Main() -> I64 {
 
 ## 性能基准
 
-测于官方 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms`）：
+测于官方 `Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`，`v0.1.9`）：
 
-| 基准项 | `0.1.6` 中位数 | `0.1.7` 中位数 | 加速比 | 吞吐 | `0.1.7` B/op | `0.1.7` allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchDotenvParse`（34 键，64 次 `${VAR}` 展开） | 49.2 us (18.7 KB / 126a) | 20.7 us | **2.38×** | 118.6 MB/s | 8.3 KB | 37 |
-| `BenchDotenvParseStrictInto`（复用 `Map`） | — | 23.3 us | **2.11×** | 105.5 MB/s | 4.1 KB | 33 |
-| `BenchDotenvParsePlain`（64 普通键值） | — | 12.8 us | — | 180.3 MB/s | 4.4 KB | 6 |
+| 基准项 | 中位数 | 吞吐 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchDotenvParse`（34 键，64 次 `${VAR}` 展开） | `24.7 us` | `99.5 MB/s` | `8.2 KB` | `37` |
+| `BenchDotenvParseStrictInto`（复用 `Map`） | `31.5 us` | `78.0 MB/s` | `4.0 KB` | `33` |
+| `BenchDotenvParsePlain`（64 普通键值） | `17.8 us` | `129.3 MB/s` | `4.5 KB` | `6` |
 
 ## 许可证
 

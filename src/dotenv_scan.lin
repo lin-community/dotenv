@@ -1,0 +1,440 @@
+//! `.env` lexer primitives, expansion context, and 2-pass byte-span entry scanner.
+
+// Maximum nested `${VAR}` expansion depth to prevent stack/memory blowup on deep chains.
+const MAX_EXPAND_DEPTH: I64 = 16
+// Maximum bytes for a single expanded value (1 MiB) and cumulative expansion work per file (8 MiB).
+const MAX_EXPANDED_VALUE_BYTES: I64 = 1_048_576
+const MAX_TOTAL_EXPANDED_BYTES: I64 = 8_388_608
+const BYTE_LF: U8 = 10
+const BYTE_CR: U8 = 13
+
+enum ValueQuoteKind {
+	Unquoted
+	SingleQuoted
+	DoubleQuoted
+}
+
+struct RawEntry {
+	key: String
+	rawStart: I64
+	rawEnd: I64
+	kind: ValueQuoteKind
+	hasSpecial: Bool
+}
+
+struct ScanResult {
+	assignments: List[RawEntry]
+	entries: Map[String, RawEntry]
+}
+
+struct ExpandCtx {
+	totalBytes: I64
+	exceeded: Bool
+	visitCount: I64
+	visiting: Array[String, 20]
+	topSb: StringBuilder
+}
+
+def ExpandCtx {
+	fun New() -> ExpandCtx {
+		ExpandCtx{
+			totalBytes: 0
+			exceeded: false
+			visitCount: 0
+			visiting: ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+			topSb: StringBuilder.WithCapacity(128)
+		}
+	}
+
+	@Inline
+	fun Charge(var self, n: I64) -> Bool {
+		if self.exceeded || n < 0 {
+			return false
+		}
+		if self.totalBytes > MAX_TOTAL_EXPANDED_BYTES - n {
+			self.exceeded = true
+			return false
+		}
+		self.totalBytes += n
+		true
+	}
+
+	@Inline
+	fun MarkExceeded(var self) {
+		self.exceeded = true
+	}
+
+	@Inline
+	fun IsVisiting(self, name: String) -> Bool {
+		var i: I64 = 0
+		for i < self.visitCount {
+			if self.visiting[i] == name {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	@Inline
+	fun PushVisit(var self, name: String) {
+		if self.visitCount < 20 {
+			self.visiting[self.visitCount] = name
+			self.visitCount += 1
+		}
+	}
+
+	@Inline
+	fun PopVisit(var self) {
+		if self.visitCount > 0 {
+			self.visitCount -= 1
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun IsSpaceByte(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == BYTE_CR
+}
+
+@Inline
+@NoGC
+fun IsVarStartByte(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+@Inline
+@NoGC
+fun IsVarContByte(b: U8) -> Bool {
+	IsVarStartByte(b) || (b >= b'0' && b <= b'9')
+}
+
+@Inline
+@NoGC
+fun IsValidVarNameBytes(bytes: Slice[U8], start: I64, end: I64) -> Bool {
+	if start >= end {
+		return false
+	}
+	if !IsVarStartByte(bytes[start]) {
+		return false
+	}
+	var i = start + 1
+	for i < end {
+		if !IsVarContByte(bytes[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun SkipHorizontalWs(bytes: Slice[U8], startPos: I64, n: I64) -> I64 {
+	var p = startPos
+	for p < n && IsSpaceByte(bytes[p]) {
+		p += 1
+	}
+	p
+}
+
+@Inline
+@NoGC
+fun SkipToEndOfLine(bytes: Slice[U8], startPos: I64, n: I64) -> I64 {
+	var p = startPos
+	for p < n && bytes[p] != BYTE_LF {
+		p += 1
+	}
+	if p < n && bytes[p] == BYTE_LF {
+		p += 1
+	}
+	p
+}
+
+@Inline
+@NoGC
+fun HasExportPrefix(bytes: Slice[U8], pos: I64, n: I64) -> Bool {
+	if pos < 0 || pos > n || n - pos < 7 {
+		return false
+	}
+	if bytes[pos] != b'e' || bytes[pos + 1] != b'x' || bytes[pos + 2] != b'p' ||
+			bytes[pos + 3] != b'o' || bytes[pos + 4] != b'r' || bytes[pos + 5] != b't' {
+		return false
+	}
+	let next = bytes[pos + 6]
+	next == b' ' || next == b'\t'
+}
+
+fun CheckTrailingAfterQuote(bytes: Slice[U8], startPos: I64, n: I64, key: String, strict: Bool) -> I64 ! String {
+	let p = SkipHorizontalWs(bytes, startPos, n)
+	if p >= n {
+		return .Ok(n)
+	}
+	let ch = bytes[p]
+	if ch == BYTE_LF {
+		return .Ok(p + 1)
+	}
+	if ch == b'#' {
+		return .Ok(SkipToEndOfLine(bytes, p, n))
+	}
+	if strict {
+		return .Err("dotenv: unexpected trailing characters after quoted value for key " + key)
+	}
+	.Ok(SkipToEndOfLine(bytes, p, n))
+}
+
+// Finds the `}` matching a `${` whose body starts at `startIdx`, accounting for nested `${...}`.
+@NoGC
+fun FindClosingBraceBytes(bytes: Slice[U8], startIdx: I64, endIdx: I64, unescapeDouble: Bool) -> I64 {
+	var i = startIdx
+	var nest: I64 = 0
+	for i < endIdx {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < endIdx {
+			i += 2
+			continue
+		}
+		if b == b'$' && i + 1 < endIdx && bytes[i + 1] == b'{' {
+			nest += 1
+			i += 2
+			continue
+		}
+		if b == b'}' {
+			if nest == 0 {
+				return i
+			}
+			nest -= 1
+		}
+		i += 1
+	}
+	-1
+}
+
+// Finds the first top-level `:-` separator in `bytes[startIdx..endIdx]`, skipping nested `${...}`.
+@NoGC
+fun FindDefaultSepBytes(bytes: Slice[U8], startIdx: I64, endIdx: I64, unescapeDouble: Bool) -> I64 {
+	var i = startIdx
+	var nest: I64 = 0
+	for i < endIdx {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < endIdx {
+			i += 2
+			continue
+		}
+		if b == b'$' && i + 1 < endIdx && bytes[i + 1] == b'{' {
+			nest += 1
+			i += 2
+			continue
+		}
+		if b == b'}' && nest > 0 {
+			nest -= 1
+			i += 1
+			continue
+		}
+		if nest == 0 && b == b':' && i + 1 < endIdx && bytes[i + 1] == b'-' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+// Single-pass byte-span scanner for the full 2-pass resolver (zero-copy `src.Slice` keys).
+fun ScanEntries(src: String, bytes: Slice[U8], strict: Bool) -> ScanResult ! String {
+	let n = bytes.Len()
+	let estEntries = if n / 32 > 8 { n / 32 } else { 8 }
+	let assignments = List[RawEntry].WithCapacity(estEntries)
+	let entries = Map[String, RawEntry].WithCapacity(estEntries)
+	var pos: I64 = 0
+
+	// Skip UTF-8 BOM if present.
+	if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+		pos = 3
+	}
+
+	for pos < n {
+		pos = SkipHorizontalWs(bytes, pos, n)
+		if pos >= n {
+			break
+		}
+		let ch = bytes[pos]
+		if ch == BYTE_LF {
+			pos += 1
+			continue
+		}
+		if ch == b'#' {
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+
+		if HasExportPrefix(bytes, pos, n) {
+			pos = SkipHorizontalWs(bytes, pos + 7, n)
+		}
+
+		let keyStart = pos
+		var eqPos: I64 = -1
+		for pos < n {
+			let b = bytes[pos]
+			if b == b'=' {
+				eqPos = pos
+				break
+			}
+			if b == BYTE_LF {
+				break
+			}
+			pos += 1
+		}
+		if eqPos < 0 {
+			if strict {
+				return .Err("dotenv: invalid line: missing '='")
+			}
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		var kStart = keyStart
+		var kEnd = eqPos
+		for kStart < kEnd && IsSpaceByte(bytes[kStart]) {
+			kStart += 1
+		}
+		for kEnd > kStart && IsSpaceByte(bytes[kEnd - 1]) {
+			kEnd -= 1
+		}
+		if kStart >= kEnd {
+			if strict {
+				return .Err("dotenv: invalid variable name: empty key")
+			}
+			pos = SkipToEndOfLine(bytes, eqPos + 1, n)
+			continue
+		}
+		let key = src.Slice(kStart, kEnd)
+		if strict && !IsValidVarNameBytes(bytes, kStart, kEnd) {
+			return .Err("dotenv: invalid variable name: " + key)
+		}
+
+		pos = SkipHorizontalWs(bytes, eqPos + 1, n)
+		if pos >= n || bytes[pos] == BYTE_LF {
+			let entry = RawEntry{
+				key: key
+				rawStart: 0
+				rawEnd: 0
+				kind: .Unquoted
+				hasSpecial: false
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+			if pos < n {
+				pos += 1
+			}
+			continue
+		}
+
+		let first = bytes[pos]
+		if first == b'"' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			var hasSpecial = false
+			for i < n {
+				let b = bytes[i]
+				if b == b'\\' && i + 1 < n {
+					hasSpecial = true
+					i += 2
+					continue
+				}
+				if b == b'"' {
+					closed = true
+					break
+				}
+				if b == b'$' {
+					hasSpecial = true
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated double-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let entry = RawEntry{
+				key: key
+				rawStart: valStart
+				rawEnd: valEnd
+				kind: .DoubleQuoted
+				hasSpecial: hasSpecial
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		} else if first == b'\'' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				if bytes[i] == b'\'' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated single-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let entry = RawEntry{
+				key: key
+				rawStart: valStart
+				rawEnd: valEnd
+				kind: .SingleQuoted
+				hasSpecial: false
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		} else {
+			let afterEq = eqPos + 1
+			var i = afterEq
+			var valEnd: I64 = -1
+			var hasSpecial = false
+			for i < n && bytes[i] != BYTE_LF {
+				let b = bytes[i]
+				if valEnd < 0 {
+					if b == b'#' && i > afterEq && IsSpaceByte(bytes[i - 1]) {
+						valEnd = i
+					} else if b == b'$' {
+						hasSpecial = true
+					}
+				}
+				i += 1
+			}
+			let rawLimit = if valEnd >= 0 { valEnd } else { i }
+			var vStart = afterEq
+			var vEnd = rawLimit
+			for vStart < vEnd && IsSpaceByte(bytes[vStart]) {
+				vStart += 1
+			}
+			for vEnd > vStart && IsSpaceByte(bytes[vEnd - 1]) {
+				vEnd -= 1
+			}
+			pos = if i < n { i + 1 } else { n }
+			let entry = RawEntry{
+				key: key
+				rawStart: vStart
+				rawEnd: vEnd
+				kind: .Unquoted
+				hasSpecial: hasSpecial
+			}
+			assignments.Push(entry)
+			entries.Set(key, entry)
+		}
+	}
+
+	.Ok(ScanResult{ assignments: assignments; entries: entries })
+}

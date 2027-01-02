@@ -1,0 +1,374 @@
+//! Optimistic single-pass zero-copy `.env` fast-path parser and expander.
+
+struct SinglePassVal {
+	fallback: Bool
+	val: String
+	totalBytes: I64
+}
+
+/// Optimistic single-pass expander: resolves directly against `resolved` without allocating
+/// `assignments`/`entries`/`visiting`. Sets `fallback = true` on forward ref, unset var, or limit.
+fun ExpandSinglePass(
+	src: String,
+	bytes: Slice[U8],
+	rawStart: I64,
+	rawEnd: I64,
+	unescapeDouble: Bool,
+	resolved: Map[String, String],
+	strict: Bool,
+	sb: StringBuilder,
+	initTotalBytes: I64,
+) -> SinglePassVal ! String {
+	sb.Clear()
+	sb.Reserve(rawEnd - rawStart + 32)
+	var totalBytes = initTotalBytes
+	var chunkStart = rawStart
+	var valueBytes: I64 = 0
+	var i = rawStart
+
+	for i < rawEnd {
+		let b = bytes[i]
+		if unescapeDouble && b == b'\\' && i + 1 < rawEnd {
+			if i > chunkStart {
+				let extra = i - chunkStart
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra || totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.AppendSlice(bytes[chunkStart..i])
+				valueBytes += extra
+				totalBytes += extra
+			}
+			let nxt = bytes[i + 1]
+			if nxt == b'n' || nxt == b'r' || nxt == b't' || nxt == b'"' || nxt == b'\\' || nxt == b'$' {
+				if valueBytes >= MAX_EXPANDED_VALUE_BYTES || totalBytes >= MAX_TOTAL_EXPANDED_BYTES {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				let outByte: U8 = if nxt == b'n' {
+					BYTE_LF
+				} else if nxt == b'r' {
+					BYTE_CR
+				} else if nxt == b't' {
+					b'\t'
+				} else if nxt == b'"' {
+					b'"'
+				} else if nxt == b'\\' {
+					b'\\'
+				} else {
+					b'$'
+				}
+				sb.AppendByte(outByte)
+				valueBytes += 1
+				totalBytes += 1
+			} else {
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - 2 || totalBytes > MAX_TOTAL_EXPANDED_BYTES - 2 {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.AppendSlice(bytes[i..i + 2])
+				valueBytes += 2
+				totalBytes += 2
+			}
+			i += 2
+			chunkStart = i
+			continue
+		}
+
+		if b == b'$' && i + 1 < rawEnd {
+			let nxt = bytes[i + 1]
+			if nxt == b'{' {
+				let innerStart = i + 2
+				let closeIdx = FindClosingBraceBytes(bytes, innerStart, rawEnd, unescapeDouble)
+				if closeIdx < 0 && strict {
+					return .Err(#"dotenv: unterminated variable expansion '${...'"#)
+				}
+				if closeIdx == innerStart && strict {
+					return .Err("dotenv: invalid variable name: empty expansion")
+				}
+				if closeIdx > innerStart {
+					let sepIdx = FindDefaultSepBytes(bytes, innerStart, closeIdx, unescapeDouble)
+					let varEnd = if sepIdx >= 0 { sepIdx } else { closeIdx }
+					let varName = src.Slice(innerStart, varEnd)
+					if strict && !IsValidVarNameBytes(bytes, innerStart, varEnd) {
+						return .Err("dotenv: invalid variable name: " + varName)
+					}
+					let expanded = match resolved.Get(varName) {
+						.Some(v) => v
+						.None => return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					if sepIdx >= 0 && expanded.Len() == 0 {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					if i > chunkStart {
+						let extra = i - chunkStart
+						if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra ||
+								totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+							return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+						}
+						sb.AppendSlice(bytes[chunkStart..i])
+						valueBytes += extra
+						totalBytes += extra
+					}
+					let eLen = expanded.Len()
+					if valueBytes > MAX_EXPANDED_VALUE_BYTES - eLen || totalBytes > MAX_TOTAL_EXPANDED_BYTES - eLen {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					sb.Append(expanded)
+					valueBytes += eLen
+					totalBytes += eLen
+					i = closeIdx + 1
+					chunkStart = i
+					continue
+				}
+			} else if IsVarStartByte(nxt) {
+				var end = i + 2
+				for end < rawEnd && IsVarContByte(bytes[end]) {
+					end += 1
+				}
+				let varName = src.Slice(i + 1, end)
+				let expanded = match resolved.Get(varName) {
+					.Some(v) => v
+					.None => return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				if i > chunkStart {
+					let extra = i - chunkStart
+					if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra ||
+							totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+						return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+					}
+					sb.AppendSlice(bytes[chunkStart..i])
+					valueBytes += extra
+					totalBytes += extra
+				}
+				let eLen = expanded.Len()
+				if valueBytes > MAX_EXPANDED_VALUE_BYTES - eLen || totalBytes > MAX_TOTAL_EXPANDED_BYTES - eLen {
+					return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+				}
+				sb.Append(expanded)
+				valueBytes += eLen
+				totalBytes += eLen
+				i = end
+				chunkStart = i
+				continue
+			}
+		}
+
+		i += 1
+	}
+
+	if chunkStart < rawEnd {
+		let extra = rawEnd - chunkStart
+		if valueBytes > MAX_EXPANDED_VALUE_BYTES - extra || totalBytes > MAX_TOTAL_EXPANDED_BYTES - extra {
+			return .Ok(SinglePassVal{ fallback: true; val: ""; totalBytes: totalBytes })
+		}
+		sb.AppendSlice(bytes[chunkStart..rawEnd])
+		totalBytes += extra
+	}
+	.Ok(SinglePassVal{ fallback: false; val: sb.Build(); totalBytes: totalBytes })
+}
+
+/// Optimistic single-pass parser: parses and resolves directly into `out` without building
+/// `assignments`/`entries`/`visiting` whenever all `${VAR}` references are already defined.
+/// Returns `true` when completed, or `false` to fall back to the full 2-pass resolver.
+fun TrySinglePassParseInto(src: String, bytes: Slice[U8], strict: Bool, out: Map[String, String]) -> Bool ! String {
+	let n = bytes.Len()
+	let sb = StringBuilder.WithCapacity(128)
+	var totalBytes: I64 = 0
+	var pos: I64 = 0
+
+	if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+		pos = 3
+	}
+
+	for pos < n {
+		pos = SkipHorizontalWs(bytes, pos, n)
+		if pos >= n {
+			break
+		}
+		let ch = bytes[pos]
+		if ch == BYTE_LF {
+			pos += 1
+			continue
+		}
+		if ch == b'#' {
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		if HasExportPrefix(bytes, pos, n) {
+			pos = SkipHorizontalWs(bytes, pos + 7, n)
+		}
+		let keyStart = pos
+		var eqPos: I64 = -1
+		for pos < n {
+			let b = bytes[pos]
+			if b == b'=' {
+				eqPos = pos
+				break
+			}
+			if b == BYTE_LF {
+				break
+			}
+			pos += 1
+		}
+		if eqPos < 0 {
+			if strict {
+				return .Err("dotenv: invalid line: missing '='")
+			}
+			pos = SkipToEndOfLine(bytes, pos, n)
+			continue
+		}
+		var kStart = keyStart
+		var kEnd = eqPos
+		for kStart < kEnd && IsSpaceByte(bytes[kStart]) {
+			kStart += 1
+		}
+		for kEnd > kStart && IsSpaceByte(bytes[kEnd - 1]) {
+			kEnd -= 1
+		}
+		if kStart >= kEnd {
+			if strict {
+				return .Err("dotenv: invalid variable name: empty key")
+			}
+			pos = SkipToEndOfLine(bytes, eqPos + 1, n)
+			continue
+		}
+		let key = src.Slice(kStart, kEnd)
+		if strict && !IsValidVarNameBytes(bytes, kStart, kEnd) {
+			return .Err("dotenv: invalid variable name: " + key)
+		}
+
+		pos = SkipHorizontalWs(bytes, eqPos + 1, n)
+		if pos >= n || bytes[pos] == BYTE_LF {
+			out.Set(key, "")
+			if pos < n {
+				pos += 1
+			}
+			continue
+		}
+		let first = bytes[pos]
+		if first == b'"' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			var hasSpecial = false
+			for i < n {
+				let b = bytes[i]
+				if b == b'\\' && i + 1 < n {
+					hasSpecial = true
+					i += 2
+					continue
+				}
+				if b == b'"' {
+					closed = true
+					break
+				}
+				if b == b'$' {
+					hasSpecial = true
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated double-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			if !hasSpecial {
+				let vLen = valEnd - valStart
+				if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+					return .Ok(false)
+				}
+				totalBytes += vLen
+				out.Set(key, if vLen == 0 {
+					""
+				} else {
+					src.Slice(valStart, valEnd)
+				})
+			} else {
+				let res = try ExpandSinglePass(src, bytes, valStart, valEnd, true, out, strict, sb, totalBytes)
+				if res.fallback {
+					return .Ok(false)
+				}
+				totalBytes = res.totalBytes
+				out.Set(key, res.val)
+			}
+		} else if first == b'\'' {
+			let valStart = pos + 1
+			var i = valStart
+			var closed = false
+			for i < n {
+				if bytes[i] == b'\'' {
+					closed = true
+					break
+				}
+				i += 1
+			}
+			if !closed && strict {
+				return .Err("dotenv: unterminated single-quoted value for key " + key)
+			}
+			let valEnd = i
+			if closed {
+				pos = try CheckTrailingAfterQuote(bytes, i + 1, n, key, strict)
+			} else {
+				pos = n
+			}
+			let vLen = valEnd - valStart
+			if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+				return .Ok(false)
+			}
+			totalBytes += vLen
+			out.Set(key, if vLen == 0 {
+				""
+			} else {
+				src.Slice(valStart, valEnd)
+			})
+		} else {
+			let afterEq = eqPos + 1
+			var i = afterEq
+			var valEnd: I64 = -1
+			var hasSpecial = false
+			for i < n && bytes[i] != BYTE_LF {
+				let b = bytes[i]
+				if valEnd < 0 {
+					if b == b'#' && i > afterEq && IsSpaceByte(bytes[i - 1]) {
+						valEnd = i
+					} else if b == b'$' {
+						hasSpecial = true
+					}
+				}
+				i += 1
+			}
+			let rawLimit = if valEnd >= 0 { valEnd } else { i }
+			var vStart = afterEq
+			var vEnd = rawLimit
+			for vStart < vEnd && IsSpaceByte(bytes[vStart]) {
+				vStart += 1
+			}
+			for vEnd > vStart && IsSpaceByte(bytes[vEnd - 1]) {
+				vEnd -= 1
+			}
+			pos = if i < n { i + 1 } else { n }
+			if !hasSpecial {
+				let vLen = vEnd - vStart
+				if vLen > MAX_EXPANDED_VALUE_BYTES || totalBytes > MAX_TOTAL_EXPANDED_BYTES - vLen {
+					return .Ok(false)
+				}
+				totalBytes += vLen
+				out.Set(key, if vLen == 0 {
+					""
+				} else {
+					src.Slice(vStart, vEnd)
+				})
+			} else {
+				let res = try ExpandSinglePass(src, bytes, vStart, vEnd, false, out, strict, sb, totalBytes)
+				if res.fallback {
+					return .Ok(false)
+				}
+				totalBytes = res.totalBytes
+				out.Set(key, res.val)
+			}
+		}
+	}
+	.Ok(true)
+}
